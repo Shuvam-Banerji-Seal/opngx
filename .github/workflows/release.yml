@@ -150,8 +150,6 @@ jobs:
       - name: Build one-click setup.exe
         shell: pwsh
         run: |
-          Compress-Archive -Path README.md, docs/STUDIO.md, docs/OUTPUTS.md, docs/ANALYSIS.md, docs/FORMAT.md, docs/BENCHMARKS.md `
-            -DestinationPath installer/docs.zip -Force
           Copy-Item build-win/opngx-engine.exe installer/
           Copy-Item dist/opngx-studio.exe installer/
           windres installer/app.rc -O coff -o installer/apprc.o
@@ -174,7 +172,10 @@ jobs:
           }
           $docs = @(Get-ChildItem (Join-Path $inst "docs") -Filter *.md -ErrorAction SilentlyContinue)
           "installed docs: $($docs.Count) ($($docs.Name -join ', '))"
-          if ($docs.Count -lt 1) { throw "the installer unpacked no docs" }
+          foreach ($d in "README.md", "STUDIO.md", "OUTPUTS.md", "ANALYSIS.md", "FORMAT.md", "BENCHMARKS.md") {
+            $f = Join-Path $inst "docs\$d"
+            if (-not (Test-Path $f) -or (Get-Item $f).Length -lt 100) { throw "doc not installed: $d" }
+          }
           $path = [Environment]::GetEnvironmentVariable("Path", "User")
           if (-not $path.StartsWith($sentinel)) { throw "user PATH was damaged: $path" }
           if (-not (($path -split ";") -contains $inst)) { throw "install dir not on PATH: $path" }

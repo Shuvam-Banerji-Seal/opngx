@@ -34,6 +34,11 @@
  *    profile names;
  *  - installing while opngx ran failed with "Payload extraction failed".
  *
+ * v2.3.0: the docs are embedded one file per resource (app.rc 110-115)
+ * and written directly. Before, a docs.zip was unpacked by starting
+ * Windows PowerShell (Expand-Archive): that left the docs folder empty
+ * under Wine, and on GitHub's windows-2025 image of 2026-11-23.
+ *
  * Build (MinGW):
  *   windres app.rc -O coff -o apprc.o
  *   gcc -O2 -mwindows -municode installer.c apprc.o -o opngx-setup.exe \
@@ -56,7 +61,6 @@
 
 #define RES_ENGINE 101
 #define RES_STUDIO 102
-#define RES_DOCS   103
 #define APP_VERSION "2.3.0"
 #define APP_VERSION_W L"2.3.0"
 #define APP_NAME_W  L"opngx"
@@ -330,33 +334,19 @@ static void delete_shortcuts(void) {
 }
 
 /* --------------------------------------------------------------- docs -- */
+/* one resource per file (app.rc): no archive, no helper process */
+static const struct { int id; const wchar_t *name; } DOCS[] = {
+    {110, L"README.md"},   {111, L"STUDIO.md"}, {112, L"OUTPUTS.md"},
+    {113, L"ANALYSIS.md"}, {114, L"FORMAT.md"}, {115, L"BENCHMARKS.md"},
+};
+
 static void install_docs(void) {
     CreateDirectoryW(g_docs, NULL);
-    wchar_t zip[PATHMAX];
-    _snwprintf(zip, PATHMAX, L"%ls\\docs.zip", g_docs);
-    if (extract_rc(RES_DOCS, zip)) return;
-    /* PowerShell single-quoted literals: a ' in a path is written as '' */
-    wchar_t qz[2 * PATHMAX], qd[2 * PATHMAX];
-    size_t a = 0, b = 0;
-    for (const wchar_t *s = zip; *s && a < 2 * PATHMAX - 2; s++) { if (*s == L'\'') qz[a++] = L'\''; qz[a++] = *s; }
-    qz[a] = 0;
-    for (const wchar_t *s = g_docs; *s && b < 2 * PATHMAX - 2; s++) { if (*s == L'\'') qd[b++] = L'\''; qd[b++] = *s; }
-    qd[b] = 0;
-    wchar_t cmd[6 * PATHMAX];
-    _snwprintf(cmd, 6 * PATHMAX,
-               L"powershell -NoProfile -NonInteractive -WindowStyle Hidden -Command "
-               L"\"Expand-Archive -Force -LiteralPath '%ls' -DestinationPath '%ls'\"", qz, qd);
-    STARTUPINFOW si;
-    PROCESS_INFORMATION pi;
-    ZeroMemory(&si, sizeof si);
-    ZeroMemory(&pi, sizeof pi);
-    si.cb = sizeof si;
-    if (CreateProcessW(NULL, cmd, NULL, NULL, FALSE, CREATE_NO_WINDOW, NULL, g_install, &si, &pi)) {
-        WaitForSingleObject(pi.hProcess, 120000);
-        CloseHandle(pi.hThread);
-        CloseHandle(pi.hProcess);
+    for (size_t i = 0; i < sizeof DOCS / sizeof DOCS[0]; i++) {
+        wchar_t path[PATHMAX];
+        _snwprintf(path, PATHMAX, L"%ls\\%ls", g_docs, DOCS[i].name);
+        extract_rc(DOCS[i].id, path);   /* a missing doc never stops the install */
     }
-    DeleteFileW(zip);
 }
 
 /* ---------------------------------------------------------- uninstall -- */

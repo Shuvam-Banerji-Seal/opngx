@@ -1,7 +1,12 @@
 1 ICON "assets/logo/icon.ico"
 101 RCDATA "opngx-engine.exe"
 102 RCDATA "opngx-studio.exe"
-103 RCDATA "docs.zip"
+110 RCDATA "README.md"
+111 RCDATA "docs/STUDIO.md"
+112 RCDATA "docs/OUTPUTS.md"
+113 RCDATA "docs/ANALYSIS.md"
+114 RCDATA "docs/FORMAT.md"
+115 RCDATA "docs/BENCHMARKS.md"
 1 VERSIONINFO
 FILEVERSION     2,3,0,0
 PRODUCTVERSION  2,3,0,0

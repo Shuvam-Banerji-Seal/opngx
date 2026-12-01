@@ -54,6 +54,9 @@ numbers, and the time axis comes from the camera rate written into the file.
   `verifybin` use the same writer.
 - **Windows: `info` follows a symbolic link** to the recording it points at, as
   extraction does.
+- **Windows setup always installs the docs.** The installer unpacked them by
+  starting PowerShell, which on some systems left the docs folder empty; it
+  now writes each document itself.
 - **`opngx video` reports errors as a message and exit code 1** (a bad crop, a
   wrong file name, ffmpeg's own failure) instead of a Python traceback.
 - **The engine no longer reads freed memory after a failed run.** When
