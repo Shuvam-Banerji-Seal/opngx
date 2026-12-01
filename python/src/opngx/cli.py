@@ -138,7 +138,8 @@ def main(argv: list[str] | None = None) -> int:
     pv2.add_argument("-o", "--out", required=True)
     pv2.add_argument("--fps", type=int, default=30)
     pv2.add_argument("-c", "--codec", choices=list(_CODECS), default="h264",
-                     help="see `opngx formats` (ffv1 = bit-exact lossless)")
+                     help="see `opngx formats` (ffv1, avi_raw = bit-exact lossless; "
+                          "avi_raw = uncompressed AVI for ImageJ/MATLAB)")
     pv2.add_argument("--crf", "--quality", dest="crf", type=int, default=None,
                      help="the codec's quality value (CRF / q / QP); default per codec")
 
@@ -392,21 +393,27 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     if args.cmd == "video":
-        st = opngx.render_video(
-            args.bin,
-            args.out,
-            mode=args.mode,
-            brightness=args.brightness,
-            contrast=args.contrast,
-            gamma=args.gamma,
-            crop=_parse_crop(args.crop),
-            footage=args.footage,
-            start=args.start,
-            count=args.frames,
-            fps=args.fps,
-            crf=args.crf,
-            codec=args.codec,
-        )
+        try:
+            st = opngx.render_video(
+                args.bin,
+                args.out,
+                mode=args.mode,
+                brightness=args.brightness,
+                contrast=args.contrast,
+                gamma=args.gamma,
+                crop=_parse_crop(args.crop),
+                footage=args.footage,
+                start=args.start,
+                count=args.frames,
+                fps=args.fps,
+                crf=args.crf,
+                codec=args.codec,
+            )
+        except (ValueError, RuntimeError, OSError) as exc:
+            # a bad crop, a wrong file name or ffmpeg's own failure: a message
+            # and exit code 1, like `batch`, not a Python traceback (cycle 31)
+            print(f"opngx: error: {exc}", file=sys.stderr)
+            return 1
         print(
             f"opngx: wrote {st['frames_written']:,} frames → {st['output']} "
             f"in {st['seconds']:.1f}s"

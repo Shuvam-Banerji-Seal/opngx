@@ -14,8 +14,10 @@ C engine on every core · Windows studio · Python package · Linux &amp; Window
 ## What it does
 
 **Extract** a recording (`.bin` + its `.footage` sidecar) to images:
-- **Pixel-identical to TimeViewer.** Every one of the 250,000 frames of this
-  project's recordings is verified against the vendor's own exports.
+- **Pixel-identical to TimeViewer.** All 250,000 frames of the five recordings
+  TimeViewer exported (brightness 49, contrast 18, gamma 1) are verified against
+  the vendor's own exports. Other curves, such as gamma ≠ 1, are not yet
+  verified against TimeViewer: use the `raw` mode for measurements.
 - **Formats:** PNG, TIFF and PGM (8 or 16 bit), BMP, lossless WebP, JPEG 2000, a
   single-file NumPy stack, or JPEG. Every lossless one is checked bit-exact.
 - **Curve:** `reference` (the recording's own brightness/contrast/gamma), `raw`
@@ -29,6 +31,8 @@ C engine on every core · Windows studio · Python package · Linux &amp; Window
 - H.264, H.265, VP9, AV1, ProRes, Motion-JPEG, GIF, or H.264 on the GPU.
 - **FFV1**, a lossless video whose every frame decodes to exactly the extracted
   pixels.
+- **Uncompressed AVI**, also bit-exact: the standard 8-bit grey AVI, for ImageJ/Fiji
+  and MATLAB.
 
 **Analyse** with switchable modules:
 - **motion tracking:** a sub-pixel trajectory, 0.044 px rms on a ring;
@@ -48,44 +52,44 @@ exported by opngx keep the camera's time axis, and lossless ones (FFV1) give exa
 | | |
 |---|---|
 | <img src="docs/img/studio-start.png" alt="Start tab" width="440"> | <img src="docs/img/studio-video.png" alt="Video tab" width="440"> |
-| **Start**: the workflow, which format to choose, recent recordings | **Video**: every codec, with a bit-exactness check for FFV1/GIF |
+| **Start**: the workflow, which format to choose, recent recordings | **Video**: every codec, with a bit-exactness check for FFV1/GIF/AVI |
 | <img src="docs/img/studio-extract.png" alt="Extract tab" width="440"> | <img src="docs/img/studio-system.png" alt="System tab" width="440"> |
 | **Extract**: formats, curve, crop, batch, verify | **System**: diagnostics, speed test, format check |
 
 ## Install
 
-**Windows:** download `opngx-setup-v2.2.0.exe` from the
+**Windows:** download `opngx-setup-v2.3.0.exe` from the
 [latest release](https://github.com/Shuvam-Banerji-Seal/opngx/releases/latest) and run it.
 - **What you get:** the studio, the `opngx-engine` command-line tool, ffmpeg, the
   docs and the sample modules.
 - **Where it goes:** your user only, so no admin rights are needed. It adds a
   Start-menu entry and is removable from *Settings → Apps*.
-- **No install:** run `opngx-studio-portable-v2.2.0.exe` instead.
+- **No install:** run `opngx-studio-portable-v2.3.0.exe` instead.
 
-**Linux:** download `opngx-studio-linux-x86_64-v2.2.0` from the same release.
+**Linux:** download `opngx-studio-linux-x86_64-v2.3.0` from the same release.
 It is the whole studio in one file, with the engine, Qt and ffmpeg inside.
 It runs on any x86-64 distro with glibc 2.35 or newer (Ubuntu 22.04+, Debian 12+,
 Fedora, Arch, …), on Wayland and X11. Nothing to install:
 
 ```bash
-chmod +x opngx-studio-linux-x86_64-v2.2.0
-./opngx-studio-linux-x86_64-v2.2.0                    # start the studio
-./opngx-studio-linux-x86_64-v2.2.0 --install-desktop  # optional: app-menu entry + icon (~/.local, no root)
+chmod +x opngx-studio-linux-x86_64-v2.3.0
+./opngx-studio-linux-x86_64-v2.3.0                    # start the studio
+./opngx-studio-linux-x86_64-v2.3.0 --install-desktop  # optional: app-menu entry + icon (~/.local, no root)
 ```
 
 `--uninstall-desktop` removes the menu entry again. If you move the file, run
 `--install-desktop` again. For the command line only, use the static engine in
-`opngx-2.2.0-linux-x86_64.tar.gz` (or the `.deb`).
+`opngx-2.3.0-linux-x86_64.tar.gz` (or the `.deb`).
 
 **Python (Linux x86_64 / Windows amd64, Python ≥ 3.9):** the wheels contain the compiled engine:
 
 ```bash
-pip install https://github.com/Shuvam-Banerji-Seal/opngx/releases/download/v2.2.0/opngx-2.2.0-py3-none-manylinux2014_x86_64.manylinux_2_17_x86_64.whl
-pip install "opngx[qt] @ https://github.com/Shuvam-Banerji-Seal/opngx/releases/download/v2.2.0/opngx-2.2.0-py3-none-win_amd64.whl"   # + the studio
+pip install https://github.com/Shuvam-Banerji-Seal/opngx/releases/download/v2.3.0/opngx-2.3.0-py3-none-manylinux2014_x86_64.manylinux_2_17_x86_64.whl
+pip install "opngx[qt] @ https://github.com/Shuvam-Banerji-Seal/opngx/releases/download/v2.3.0/opngx-2.3.0-py3-none-win_amd64.whl"   # + the studio
 ```
 
 The Linux wheel runs on any distro with glibc ≥ 2.17. The sdist
-(`opngx-2.2.0.tar.gz`) installs anywhere and runs on numpy, producing the same
+(`opngx-2.3.0.tar.gz`) installs anywhere and runs on numpy, producing the same
 pixels more slowly.
 
 **From source:**
@@ -111,6 +115,7 @@ opngx extract recording.bin -o frames/ -F tif --bit-depth 16 --crop 100,80,512,3
 opngx batch Footages/ -o Out/                              # a folder of recordings
 opngx video recording.bin -o clip.mp4                      # H.264
 opngx video recording.bin -o archive.mkv -c ffv1           # lossless, bit-exact
+opngx video recording.bin -o stack.avi -c avi_raw          # uncompressed AVI for ImageJ/MATLAB, bit-exact
 opngx formats                                              # every format and codec, and what it keeps
 opngx analyze recording.bin -m motion_tracking -o trajectory.csv
 opngx analyze Footages/ --batch -m brownian_motion -p brownian_motion.pixel_size_um=0.1 -o Results/

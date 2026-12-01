@@ -41,13 +41,14 @@ whether to use a new folder or delete the old frames first. See
 ## Video
 One video file from the loaded recording, with the bundled ffmpeg:
 - **Codecs:** H.264 (plays everywhere), H.265, VP9, AV1, **FFV1 (lossless,
-  bit-exact)**, ProRes 422 HQ, Motion-JPEG, GIF (lossless for this footage), and
+  bit-exact)**, ProRes 422 HQ, Motion-JPEG, **uncompressed AVI (lossless,
+  bit-exact; the standard 8-bit AVI for ImageJ/Fiji and MATLAB)**, GIF (lossless for this footage), and
   H.264 on the graphics card when one is available. Codecs that do not work on this
   computer are greyed out.
 - **Settings:** the quality control follows the codec (CRF, q or QP); *real time*
   sets the frame rate from the camera's timestamps.
 - **Crop and curve:** the crop and the transform come from the Extract tab.
-- **Proof:** after an FFV1 or GIF render, *Check the last video is bit-exact* decodes
+- **Proof:** after an FFV1, GIF or uncompressed AVI render, *Check the last video is bit-exact* decodes
   every frame and compares it with the extracted pixels.
 - **Stopping:** the main Cancel (Esc) and this tab's Stop both stop a render.
 

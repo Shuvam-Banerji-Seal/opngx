@@ -40,6 +40,14 @@ void port_closedir(port_dir *d);
 /* fopen that accepts UTF-8 paths on Windows (ANSI-codepage safe). */
 FILE *port_fopen_u8(const char *path, const char *mode);
 
+/* Size in bytes of the regular file at `path` (UTF-8, symlinks followed),
+ * 64-bit on every platform; -1 if it cannot be read or is not a file. */
+int64_t port_file_size(const char *path);
+
+/* Write `s` as a JSON string literal (escaped; invalid UTF-8 -> U+FFFD).
+ * Defined in util.c; shared by metadata.json and the --json reports. */
+void opngx_json_fputs(FILE *fp, const char *s);
+
 /* Write the entire buffer to a new/truncated file. Returns 0 on success. */
 int port_write_whole_file(const char *path, const void *buf, size_t n);
 /* Same, then set the file's modification time to mtime_ms (milliseconds

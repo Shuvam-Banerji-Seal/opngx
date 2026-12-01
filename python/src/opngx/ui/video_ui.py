@@ -36,6 +36,9 @@ _HELP = {
     "prores": "Apple ProRes 422 HQ for video editors (Premiere, DaVinci Resolve, Final Cut). "
               "Near-lossless and large.",
     "mjpeg": "Motion-JPEG: every frame stands alone, so frame-accurate seeking in old software. Lossy.",
+    "avi_raw": "Uncompressed AVI: the standard 8-bit AVI (grey palette, bottom-up rows) that ImageJ/Fiji "
+               "reads ('uncompressed 8 bit with palette') - use it instead of Motion-JPEG for ImageJ. "
+               "LOSSLESS and bit-exact (checked below). Files are as large as the pixels (about the .bin's size).",
     "gif": "Animated GIF with 256 greys - LOSSLESS for this 8-bit footage. For slides and chat; "
            "keep it short (files grow quickly).",
     "h264_gpu": "H.264 on the graphics card (NVIDIA NVENC, Intel Quick Sync, AMD AMF). Fastest when "
@@ -51,6 +54,7 @@ _USE = {
     "ffv1": "archiving and measurements: bit-exact",
     "prores": "video editing software",
     "mjpeg": "frame-accurate seeking in old software",
+    "avi_raw": "ImageJ, MATLAB, LabVIEW: bit-exact",
     "gif": "short clips in slides and chat; exact",
     "h264_gpu": "fastest H.264, on the graphics card",
 }
@@ -193,7 +197,7 @@ class VideoView(QtWidgets.QWidget):
         rv.addWidget(self.table, 1)
         self.check_btn = QtWidgets.QPushButton("Check the last video is bit-exact")
         _icons.set_icon(self.check_btn, "shield", "text")
-        self.check_btn.setToolTip("Decode the last FFV1 / GIF video and compare every frame with the "
+        self.check_btn.setToolTip("Decode the last FFV1 / GIF / uncompressed AVI video and compare every frame with the "
                                   "extracted pixels.")
         self.check_btn.setEnabled(False)
         self.check_btn.clicked.connect(self._check_exact)

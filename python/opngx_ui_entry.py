@@ -15,7 +15,7 @@ import sys  # noqa: E402
 def _selftest_video() -> int:
     """Prove the BUNDLED ffmpeg works inside this exe for every codec the
     studio offers: synthesize a tiny recording, render it with each codec,
-    and check the lossless ones (FFV1, GIF) decode back bit-exact.
+    and check the lossless ones (FFV1, GIF, uncompressed AVI) decode back bit-exact.
     Exit code 0 = pass."""
     import struct, tempfile
     from pathlib import Path
@@ -60,7 +60,7 @@ def _selftest_video() -> int:
         if bad:
             print("SELFTEST-VIDEO FAIL", bad)
             return 1
-        print(f"SELFTEST-VIDEO PASS ({len(_video.CODECS) - 1} codecs; FFV1 and GIF bit-exact)")
+        print(f"SELFTEST-VIDEO PASS ({len(_video.CODECS) - 1} codecs; FFV1, GIF and uncompressed AVI bit-exact)")
         return 0
     except Exception:  # noqa: BLE001
         import traceback

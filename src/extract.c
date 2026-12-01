@@ -263,6 +263,9 @@ static int write_timestamps(opngx_job *j) {
 }
 
 /* ---- metadata.json ---- */
+/* Paths are written with opngx_json_fputs (util.c): every Windows path holds
+ * backslashes, and v2.2.0 wrote them raw, so metadata.json was invalid JSON
+ * on Windows (cycle 30). */
 static int write_metadata(opngx_job *j, const footage_t *ft) {
     char path[1200];
     snprintf(path, sizeof path, "%s/metadata.json", j->out_dir);
@@ -270,7 +273,7 @@ static int write_metadata(opngx_job *j, const footage_t *ft) {
     if (!fp) { snprintf(j->err, sizeof j->err, "open %.380s: %s", path, strerror(errno)); return -1; }
     fprintf(fp, "{\n");
     fprintf(fp, "  \"engine\": \"opngx %s\",\n", OPNGX_VERSION);
-    fprintf(fp, "  \"source_bin\": \"%s\",\n", j->bin_path);
+    fputs("  \"source_bin\": ", fp); opngx_json_fputs(fp, j->bin_path); fputs(",\n", fp);
     fprintf(fp, "  \"width\": %u,\n", j->p.width);
     fprintf(fp, "  \"height\": %u,\n", j->p.height);
     fprintf(fp, "  \"output_width\": %u,\n", j->out_w);
@@ -285,7 +288,9 @@ static int write_metadata(opngx_job *j, const footage_t *ft) {
     fprintf(fp, "  \"transform\": {\"brightness\": %.1f, \"contrast\": %.1f, \"gamma\": %g},\n",
             j->p.brightness, j->p.contrast, j->p.gamma);
     fprintf(fp, "  \"bit_depth\": %d,\n", j->p.bit_depth);
-    if (ft && ft->camera_name[0]) fprintf(fp, "  \"camera_name\": \"%s\",\n", ft->camera_name);
+    if (ft && ft->camera_name[0]) {
+        fputs("  \"camera_name\": ", fp); opngx_json_fputs(fp, ft->camera_name); fputs(",\n", fp);
+    }
     if (ft && ft->framerate > 0) fprintf(fp, "  \"framerate_nominal\": %g,\n", ft->framerate);
     if (ft && ft->framerate_real > 0) fprintf(fp, "  \"framerate_real\": %g,\n", ft->framerate_real);
     if (ft && ft->exposure >= 0) fprintf(fp, "  \"exposure_us\": %g,\n", ft->exposure);
@@ -561,11 +566,12 @@ static int output_guard(opngx_job *j) {
         fclose(fp);
         int same = !strcmp(old_rec, rec) && !strcmp(old_set, set);
         if (!same && !j->allow_mixed) {
-            /* the message is cut to fit j->err on purpose */
+            /* the message is cut to fit j->err on purpose: 171 fixed chars + 38 + 2 x 150
+             * = 509 < 512, so GCC 16 no longer flags it (-Werror broke RelWithDebInfo) */
             int n = snprintf(j->err, sizeof j->err,
-                     "the output folder already holds frames of %s (%.200s). Writing this run "
+                     "the output folder already holds frames of %s (%.150s). Writing this run "
                      "there would mix two sequences. Choose an empty folder, or allow mixing "
-                     "explicitly (--allow-mixed). Folder: %.200s",
+                     "explicitly (--allow-mixed). Folder: %.150s",
                      strcmp(old_rec, rec) ? "ANOTHER recording" : "the same recording with OTHER settings",
                      old_src[0] ? old_src + 7 : "see .opngx-run", j->out_dir);
             (void)n;

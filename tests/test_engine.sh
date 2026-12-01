@@ -304,7 +304,9 @@ check "batch accepts --brightness/--contrast/--gamma/--channels"
     --mode custom --brightness 20 --contrast 30 --gamma 2.0 --channels gray -j 4 2>/dev/null
 BATCHOUT="$TMP/b22root/cam_9_9"
 [ -d "$BATCHOUT" ] || BATCHOUT="$TMP/b22root/cam_9_9/PNG"
-if diff -r "$TMP/b22ref" "$BATCHOUT" >/dev/null 2>&1; then
+# the hidden run record names the source path, whose separators differ
+# between batch and extract when the engine is given Windows paths
+if diff -r -x .opngx-run "$TMP/b22ref" "$BATCHOUT" >/dev/null 2>&1; then
   check "batch pixels == single-extract pixels for the same B/C/G"
 else
   bad "batch pixels == single-extract pixels for the same B/C/G"
@@ -420,6 +422,179 @@ for F in bmp tif jpg; do
     [ "$(ls "$TMP/tiny_$F" | wc -l)" -ge 3 ]
     check "17x9 crop encodes as $F (v1.7.0: encoder buffer overflow, 0 frames)"
 done
+
+echo "== T-26: info sizes recordings past 2/4 GiB exactly (cycle 30) =="
+# v2.2.0 read the size with ftell() into a `long`, which is 32-bit on
+# Windows: every real recording (> 2 GiB) printed a negative bin_size and
+# capacity there. A sparse 5 GiB file costs no disk space on Linux and under
+# Wine; on real Windows NTFS it is not sparse and needs ~5 GiB free (cycle 31).
+BIG="$TMP/big.bin"
+python3 -c "open(r'$BIG', 'wb').truncate(5 * 1024**3)"
+INFO=$("$ENGINE" info --bin "$BIG" --footage "$TMP/fix/cam_9.9/cam_9.9.footage" 2>&1)
+EXP_CAP=$(( 5 * 1024 * 1024 * 1024 / (8 + 64 * 48) ))
+echo "$INFO" | grep -q "bin_size:     5368709120 bytes" && echo "$INFO" | grep -q "capacity $EXP_CAP frames"
+check "info: 5 GiB recording -> bin_size 5368709120, capacity $EXP_CAP frames"
+rm -f "$BIG"
+# an empty (truncated) recording is exactly when `info` is used to diagnose:
+# v2.2.0 printed 0 here; the first cycle-30 fix (size via a mapping, which
+# fails on 0 bytes) printed nothing
+: > "$TMP/empty.bin"
+INFO=$("$ENGINE" info --bin "$TMP/empty.bin" --footage "$TMP/fix/cam_9.9/cam_9.9.footage" 2>&1)
+echo "$INFO" | grep -q "bin_size:     0 bytes" && echo "$INFO" | grep -q "capacity 0 frames"
+check "info: 0-byte recording -> bin_size 0, capacity 0"
+INFO=$("$ENGINE" info --bin "$TMP/does-not-exist.bin" --footage "$TMP/fix/cam_9.9/cam_9.9.footage" 2>&1)
+echo "$INFO" | grep -q "bin_size:     unreadable"
+check "info: missing recording says so instead of printing nothing"
+mkdir -p "$TMP/adir.bin"
+INFO=$("$ENGINE" info --bin "$TMP/adir.bin" --footage "$TMP/fix/cam_9.9/cam_9.9.footage" 2>&1)
+echo "$INFO" | grep -q "bin_size:     unreadable"
+check "info: a directory is not sized as a recording"
+case "$ENGINE" in
+  *wine*|*.exe) ;;  # a Windows symlink needs privileges; Wine follows host links anyway
+  *)
+    ln -s "$TMP/big.bin.target" "$TMP/link.bin" 2>/dev/null
+    python3 -c "open(r'$TMP/big.bin.target', 'wb').truncate(3 * 1024**3)"
+    INFO=$("$ENGINE" info --bin "$TMP/link.bin" --footage "$TMP/fix/cam_9.9/cam_9.9.footage" 2>&1)
+    echo "$INFO" | grep -q "bin_size:     3221225472 bytes"
+    check "info: a symlinked recording is sized by its target (as extraction reads it)"
+    rm -f "$TMP/link.bin" "$TMP/big.bin.target"
+    ;;
+esac
+
+echo "== T-27: metadata.json is valid JSON for any path (cycle 30) =="
+# v2.2.0 wrote source_bin unescaped: every Windows path (C:\Users\...) made
+# the file invalid JSON, and the studio's Verify then silently fell back to
+# the CURRENT crop instead of the run's. POSIX names may hold \ and ", which
+# reproduces the same failure here.
+case "$ENGINE" in
+  *wine*|*.exe) JDIR="$TMP/json dir" ;;
+  *)            JDIR="$TMP/json \\ \"q\" dir" ;;  # POSIX: \ and " are legal in names
+esac
+mkdir -p "$JDIR"
+cp "$TMP/fix/cam_9.9/cam_9.9.bin" "$TMP/fix/cam_9.9/cam_9.9.footage" "$JDIR/" 2>/dev/null
+JBIN="$JDIR/cam_9.9.bin"
+case "$ENGINE" in
+  # cycle 31 review: make sure a BACKSLASH path really reaches the engine
+  # (a wrapper may pass /tmp/... through unchanged)
+  *wine*|*.exe) command -v winepath >/dev/null && JBIN="$(winepath -w "$JDIR/cam_9.9.bin" 2>/dev/null)" ;;
+esac
+"$ENGINE" extract --bin "$JBIN" --footage "$JDIR/cam_9.9.footage" \
+    --out "$TMP/t27" --prefix cam_ --frames 2 --metadata 2>/dev/null
+python3 - "$TMP/t27/metadata.json" "$JBIN" << 'EOF'
+import json, sys
+m = json.load(open(sys.argv[1], encoding="utf-8"))
+assert m["source_bin"] == sys.argv[2], (m["source_bin"], sys.argv[2])   # exact round trip
+assert "\\" in m["source_bin"], m["source_bin"]                            # a backslash was escaped
+EOF
+check "metadata.json parses and source_bin round-trips exactly a path holding \\ (and \" on POSIX)"
+
+echo "== T-32: a refused run prints the engine's reason and exits 1 (cycle 32) =="
+# cmd_extract printed opngx_job_errstr(job) AFTER opngx_job_free(job): a
+# heap-use-after-free on every failed run (AddressSanitizer: main.c:247).
+# Normal builds usually still printed the text, so this gate bites under ASan.
+"$ENGINE" extract --bin "$TMP/fix/cam_9.9/cam_9.9.bin" --footage "$TMP/fix/cam_9.9/cam_9.9.footage" \
+    --out "$TMP/t32" --prefix cam_ --frames 2 -m raw >/dev/null 2>&1
+"$ENGINE" extract --bin "$TMP/fix/cam_9.9/cam_9.9.bin" --footage "$TMP/fix/cam_9.9/cam_9.9.footage" \
+    --out "$TMP/t32" --prefix cam_ --frames 2 >/dev/null 2>"$TMP/t32err.txt"
+RC=$?
+[ $RC -eq 1 ] && grep -q "would mix two sequences" "$TMP/t32err.txt" && ! grep -q "AddressSanitizer" "$TMP/t32err.txt"
+check "same folder, other curve: refused with the engine's reason, exit 1 (no use-after-free)"
+
+echo "== T-30: name width at the exact 100,000 / 100,001-frame boundary (cycle 31) =="
+# frame i stores i (little-endian) in its 2x2 pixels, so a name pointing at
+# the wrong frame is caught, not only a wrong width
+mk_rec() {  # mk_rec DIR NFRAMES W H [SPARSE_PATTERN_FRAMES...]
+python3 - "$@" << 'EOF'
+import os, re, sys
+import numpy as np
+d, n, w, h = sys.argv[1], int(sys.argv[2]), int(sys.argv[3]), int(sys.argv[4])
+special = [int(x) for x in sys.argv[5:]]
+os.makedirs(d, exist_ok=True)
+stride = 8 + w * h
+binp = os.path.join(d, "rec.bin")
+if not special:                                  # dense: every frame carries its index
+    rec = np.zeros(n, dtype=[("ts", "<u8"), ("px", "u1", (w * h,))])
+    rec["ts"] = 1000 + 2000 * np.arange(n, dtype=np.uint64)
+    idx = np.arange(n, dtype="<u4").view(np.uint8).reshape(n, 4)
+    rec["px"][:, :4] = idx
+    rec.tofile(binp)
+else:                                            # sparse: only the listed frames are written
+    with open(binp, "wb") as f:
+        f.truncate(n * stride)
+        for k in special:
+            f.seek(k * stride)
+            f.write((1000 + 2000 * k).to_bytes(8, "little"))
+            f.write(((np.arange(w * h) * 7 + k) % 251).astype(np.uint8).tobytes())
+src = open(os.environ["FOOT"], encoding="utf-8-sig").read()
+for k, v in (("ResolutionX", w), ("ResolutionY", h), ("NumberOfImages", n)):
+    src = re.sub(r"<%s>[^<]*<" % k, "<%s>%d<" % (k, v), src)
+open(os.path.join(d, "rec.footage"), "w", encoding="utf-8").write(src)
+EOF
+}
+export FOOT="$TMP/fix/cam_9.9/cam_9.9.footage"
+for NF in 100000 100001; do
+    mk_rec "$TMP/b$NF" $NF 2 2
+    "$ENGINE" extract --bin "$TMP/b$NF/rec.bin" --footage "$TMP/b$NF/rec.footage" --out "$TMP/b$NF/out" \
+        -m raw --channels gray --start $((NF - 2)) --frames 2 2>/dev/null
+    python3 - "$TMP/b$NF/out" $NF << 'EOF'
+import os, sys
+import numpy as np
+from PIL import Image
+d, n = sys.argv[1], int(sys.argv[2])
+width = 5 if n <= 100000 else 6
+want = [f"brow_{i:0{width}d}.Png" for i in (n - 2, n - 1)]
+got = sorted(x for x in os.listdir(d) if x.endswith(".Png"))
+assert got == want, (got, want)
+for i, name in zip((n - 2, n - 1), want):
+    px = np.asarray(Image.open(os.path.join(d, name))).ravel()[:4]
+    assert int.from_bytes(px.tobytes(), "little") == i, (name, list(px))
+EOF
+    check "$NF frames: last two named with the right width and holding frames $((NF - 2)), $((NF - 1))"
+done
+
+echo "== T-31: frames past 4 GiB come from the right offset (sparse file, cycle 31) =="
+# every real recording before Set B was < 4 GiB, so a 32-bit offset bug could
+# never have shown; this pins it for good (sparse on Linux/Wine; on real
+# Windows NTFS this needs ~4.3 GiB free)
+K=$(( (1 << 32) / (8 + 64 * 48) + 5 ))
+NB=$(( K + 10 ))
+mk_rec "$TMP/big4" $NB 64 48 $K $((K + 1)) $((NB - 1))
+"$ENGINE" extract --bin "$TMP/big4/rec.bin" --footage "$TMP/big4/rec.footage" --out "$TMP/big4/a" \
+    -m raw --channels gray --start $K --frames 2 2>/dev/null &&
+"$ENGINE" extract --bin "$TMP/big4/rec.bin" --footage "$TMP/big4/rec.footage" --out "$TMP/big4/b" \
+    -m raw --channels gray --start $((NB - 1)) --frames 1 2>/dev/null
+python3 - "$TMP/big4" $K $NB << 'EOF'
+import os, sys
+import numpy as np
+from PIL import Image
+d, k, n = sys.argv[1], int(sys.argv[2]), int(sys.argv[3])
+width = max(5, len(str(n - 1)))
+for sub, idxs in (("a", (k, k + 1)), ("b", (n - 1,))):
+    for i in idxs:
+        p = os.path.join(d, sub, f"brow_{i:0{width}d}.Png")
+        want = ((np.arange(64 * 48) * 7 + i) % 251).astype(np.uint8).reshape(48, 64)
+        assert np.array_equal(np.asarray(Image.open(p)), want), p
+EOF
+check "frames $K, $((K + 1)) (past 4 GiB) and the last of $NB frames are exact and correctly named"
+rm -f "$TMP/big4/rec.bin"
+
+case "$ENGINE" in
+  *wine*|*.exe) ;;  # Windows hands the engine UTF-8 converted from UTF-16: always valid
+  *)
+    echo "== T-29: metadata.json stays valid UTF-8 JSON for a non-UTF-8 POSIX path (cycle 31) =="
+    BDIR="$TMP/bad$(printf '\377')name"
+    mkdir -p "$BDIR"
+    cp "$TMP/fix/cam_9.9/cam_9.9.bin" "$TMP/fix/cam_9.9/cam_9.9.footage" "$BDIR/" 2>/dev/null
+    "$ENGINE" extract --bin "$BDIR/cam_9.9.bin" --footage "$BDIR/cam_9.9.footage" \
+        --out "$TMP/t29" --prefix cam_ --frames 2 --metadata 2>/dev/null
+    python3 - "$TMP/t29/metadata.json" << 'EOF'
+import json, sys
+m = json.load(open(sys.argv[1], encoding="utf-8"))   # strict UTF-8, strict JSON
+assert "bad�name" in m["source_bin"], m["source_bin"]
+EOF
+    check "invalid UTF-8 byte in the path becomes U+FFFD; metadata.json still parses"
+    ;;
+esac
 echo
 echo "RESULTS: $PASS passed, $FAIL failed"
 [ $FAIL -eq 0 ]

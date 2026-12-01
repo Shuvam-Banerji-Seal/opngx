@@ -865,6 +865,10 @@ class MainWindow(QtWidgets.QMainWindow):
         self.tabs = QtWidgets.QTabWidget()
         self.tabs.setObjectName("workspaces")
         self.tabs.setDocumentMode(True)
+        # setDocumentMode(True) also switches the tab bar's base on: a 1-px
+        # (white, unstyled) line through the top of the tabs across the whole
+        # window. The pane has no border, so there is nothing for it to join.
+        self.tabs.tabBar().setDrawBase(False)
         outer.addWidget(self.tabs, 1)
         extract_page = QtWidgets.QWidget()
         ext_lay = QtWidgets.QVBoxLayout(extract_page)
@@ -1233,7 +1237,9 @@ class MainWindow(QtWidgets.QMainWindow):
         self._tip(
             self.prefix_edit,
             "Filename prefix",
-            "Files become prefix + 5-digit index + ext, e.g. brow_00000.Png.",
+            "Files become prefix + frame index + ext, e.g. brow_00000.Png. The index has 5 digits "
+            "(TimeViewer's), or as many as the recording's last frame needs (6 above 100,000 frames), "
+            "so name order is frame order.",
         )
         self._tip(
             self.ext_edit,
@@ -1524,7 +1530,8 @@ class MainWindow(QtWidgets.QMainWindow):
         for name, icon, tip in (
             ("start", "home", "What opngx does, the three steps of a session, which output to choose, recent recordings"),
             ("extract", "download", "One image per frame: PNG, TIFF, PGM, BMP, WebP, JPEG 2000, NumPy stack, JPEG; crop; batch; verify"),
-            ("video", "film", "One video file: H.264, H.265, VP9, AV1, lossless FFV1, ProRes, MJPEG, GIF, GPU H.264"),
+            ("video", "film", "One video file: H.264, H.265, VP9, AV1, lossless FFV1, ProRes, MJPEG, "
+                              "uncompressed AVI, GIF, GPU H.264"),
             ("analyze", "chart", "Analysis modules (motion tracking, Brownian/trap, focus, drift, particles, flicker, "
                                  "ROI statistics, yours) and their data files"),
             ("editor", "code", "Write, validate and test analysis modules (Python) and docs (Markdown)"),

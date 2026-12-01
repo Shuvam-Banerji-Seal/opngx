@@ -82,6 +82,25 @@ FILE *port_fopen_u8(const char *path, const char *mode) {
     return fp;
 }
 
+int64_t port_file_size(const char *path) {
+    /* Open the file itself: CreateFileW follows a symbolic link to its
+     * target (as extraction does), while GetFileAttributesExW reports the
+     * LINK (Microsoft: "returns attributes for the symbolic link"), i.e. size
+     * 0 for a symlinked .bin (cycle 31 review). Without
+     * FILE_FLAG_BACKUP_SEMANTICS a directory cannot be opened: -1. */
+    wchar_t *wp = win_wpath(path);
+    if (!wp) return -1;
+    HANDLE fh = CreateFileW(wp, FILE_READ_ATTRIBUTES,
+                            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                            NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+    free(wp);
+    if (fh == INVALID_HANDLE_VALUE) return -1;
+    LARGE_INTEGER sz;
+    BOOL ok = GetFileSizeEx(fh, &sz);
+    CloseHandle(fh);
+    return ok ? (int64_t)sz.QuadPart : -1;
+}
+
 int port_map_file(const char *path, opngx_mapped_file *out) {
     memset(out, 0, sizeof *out);
     wchar_t *wp = win_wpath(path);
@@ -510,6 +529,12 @@ void port_closedir(port_dir *d) {
 #include <fcntl.h>
 #include <unistd.h>
 #include <dirent.h>
+
+int64_t port_file_size(const char *path) {
+    struct stat st;
+    if (stat(path, &st) != 0 || !S_ISREG(st.st_mode)) return -1;
+    return (int64_t)st.st_size;
+}
 
 int port_map_file(const char *path, opngx_mapped_file *out) {
     memset(out, 0, sizeof *out);

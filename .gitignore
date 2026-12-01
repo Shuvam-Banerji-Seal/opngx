@@ -40,3 +40,5 @@ _bundled_ffmpeg*
 # wheel staging for the native engine (scripts/build_wheel.py)
 python/src/opngx/_native/*
 !python/src/opngx/_native/README.txt
+# packaged-app selftest logs (opngx-studio --selftest-*)
+selftest-*.log

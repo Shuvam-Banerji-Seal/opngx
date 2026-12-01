@@ -79,6 +79,7 @@ gyan.dev 7.1 build, so nothing needs installing). Measured on 120 frames of
 |---|---|:---:|---:|---:|---:|---:|
 | **FFV1** | .mkv | **bit-exact** | 0 | ∞ | 19.8 | 2,045 |
 | **GIF** | .gif | **bit-exact** | 0 | ∞ | 14.5 | 1,299 |
+| **Uncompressed AVI** | .avi | **bit-exact** | 0 | ∞ | 35.3 | 2,354 |
 | ProRes 422 HQ | .mov | lossy | 3 | 50.0 dB | 28.3 | 1,071 |
 | H.264 (CRF 18) | .mp4 | lossy | 20 | 40.7 dB | 0.44 | 1,159 |
 | AV1 (CRF 30) | .mkv | lossy | 24 | 41.4 dB | 0.13 | 348 |
@@ -90,7 +91,23 @@ gyan.dev 7.1 build, so nothing needs installing). Measured on 120 frames of
 - **Lossy codecs and the same image:** inter-frame codecs (H.264/H.265/VP9/AV1)
   compress static scenes to almost nothing, hence < 1 KiB per frame.
 - **Odd crop sizes:** 4:2:0 codecs need even sizes, so they get one black
-  row/column of padding. FFV1, GIF and MJPEG keep the exact size.
+  row/column of padding. FFV1, GIF, MJPEG and uncompressed AVI keep the exact size.
+- **Uncompressed AVI** (`-c avi_raw`) is the standard 8-bit AVI: `BI_RGB`
+  frames with a 256-grey palette whose index *is* the grey value, bottom-up
+  rows padded to 4 bytes. ImageJ 1.54's AVI reader opens it as an 8-bit stack
+  with every pixel exact (checked on 50-, 3,000-, 5,000- and 50,000-frame
+  files, crops 3 to 256 pixels wide), and MATLAB's `VideoReader` reads indexed
+  and grayscale AVI. Files over 1 GB are written as OpenDML (AVI 2.0). It is as
+  large as the pixels, about the size of the `.bin`, and must be named `.avi`.
+  ImageJ's reader notes that most Motion-JPEG AVIs are not read correctly, so
+  use this one for ImageJ. ImageJ times its slices with the AVI's frame rate:
+  export with the camera rate (*real time*, or `--fps 500`) to see real seconds.
+  Reading it with ffmpeg directly as `-pix_fmt gray` is off by one on 36 of the
+  256 levels (ffmpeg's palette conversion); opngx converts through RGB, which is
+  exact, and maps palette indices itself after a seek (ffmpeg drops an AVI's
+  palette when it seeks).
+  (Measured with the method above on this machine: FFV1 gave 19.8 KiB/frame and
+  2,186 frames/s.)
 - **GPU H.264:** the encoder is tried for real before it is offered (a listed
   encoder can still lack a GPU or driver).
 - **Quality knob:** the default is shown in the studio and with

@@ -326,7 +326,7 @@ static int verify_one_pair(vshared_t *vs, pslot *sa, pslot *sb,
     snprintf(p2, sizeof p2, "%.500s/%.600s", vs->out_dir, vs->on[oi]);
 
     png_view v1, v2;
-    char why[256] = "";
+    char why[512] = "";  /* fits every load_png_pixels message (<= 425 B); 256 broke GCC 16 -Werror builds */
     int bad = 0;
     uint64_t ok_bytes = 0;
 
@@ -543,7 +543,7 @@ static int bverify_one(bshared *bs, bmem *m, const char *name) {
     uint8_t *qref = m->qref;
     int rc = -1;
     png_view v;
-    char why[256] = "";
+    char why[512] = "";  /* fits every load_png_pixels message (<= 425 B); 256 broke GCC 16 -Werror builds */
     if (!scratch || !qref || (bs->cropped && !m->win)) goto out;
 
     {

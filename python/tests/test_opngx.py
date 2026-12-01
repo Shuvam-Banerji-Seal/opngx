@@ -666,6 +666,508 @@ def test_video_codecs_lossless_are_bit_exact_and_errors_surface(fixture_dir, tmp
     assert "Broken pipe" not in str(ei.value) and "ffmpeg failed" in str(ei.value)
 
 
+def _read_avi_bi_rgb8(path):
+    """Minimal AVI reader written for this test (no ffmpeg): the first video
+    stream's BITMAPINFOHEADER + palette and every 'NNdb'/'NNdc' frame chunk,
+    across OpenDML 'AVIX' RIFFs. This is what ImageJ, MATLAB or VfW see."""
+    import struct
+
+    b = open(path, "rb").read()
+    out = {"frames": [], "riffs": []}
+
+    def walk(off, end):
+        while off + 8 <= end:
+            cid, size = b[off:off + 4], struct.unpack("<I", b[off + 4:off + 8])[0]
+            d = off + 8
+            if cid in (b"RIFF", b"LIST"):
+                if cid == b"RIFF":
+                    out["riffs"].append(b[d:d + 4])
+                walk(d + 4, d + size)
+            elif cid == b"strf" and "bih" not in out:
+                f = struct.unpack("<IiiHHIIiiII", b[d:d + 40])
+                out["bih"] = dict(w=f[1], h=f[2], bpp=f[4], compression=f[5], size_image=f[6], clr_used=f[9])
+                pal = b[d + 40:d + size]
+                out["palette"] = [tuple(pal[i:i + 3]) for i in range(0, len(pal) - len(pal) % 4, 4)]
+            elif cid[2:] in (b"db", b"dc"):  # AVI video chunks: either id (ffmpeg writes 'dc')
+                out["frames"].append(b[d:d + size])
+            off = d + size + (size & 1)
+
+    walk(0, len(b))
+    return out
+
+
+def test_video_avi_raw_is_bit_exact_standard_8bit_avi(fixture_dir, tmp_path):
+    """cycle 30: uncompressed AVI export. The file must be the classic
+    8-bit BI_RGB + 256-grey-palette layout that ImageJ/Fiji, MATLAB and
+    Windows read (DWORD-padded rows, every frame in order, pixels exact),
+    and opngx must read its own file back exactly: ffmpeg's direct
+    pal8->gray conversion is off by one on 36 of 256 levels."""
+    from opngx import video
+    from opngx.quality import build_lut
+    from opngx.videosrc import VideoFrameReader, decode_range, probe_video
+
+    if not video.ffmpeg_available():
+        pytest.skip("no ffmpeg")
+    assert "avi_raw" in video.CODECS and video.CODECS["avi_raw"]["ext"] == ".avi"
+    assert video.CODECS["avi_raw"]["lossless"]
+    binp = str(fixture_dir / "cam_9.9" / "cam_9.9.bin")
+    m = opngx.probe(binp)
+    lut = np.asarray(build_lut(m.brightness, m.contrast, m.gamma), np.uint8)
+    raw = np.fromfile(binp, np.uint8)
+    crop = (1, 2, 33, 21)  # width 33: rows need padding to 36 bytes
+    x, y, w, h = crop
+    n = 20
+    exp = np.stack([lut[raw[i * m.frame_stride + 8: i * m.frame_stride + 8 + m.width * m.height]
+                        .reshape(m.height, m.width)[y: y + h, x: x + w]] for i in range(n)])
+    out = tmp_path / "v.avi"
+    st = video.render_video(binp, str(out), count=n, crop=crop, codec="avi_raw", fps=25)
+    assert st["lossless"] and st["frames_written"] == n
+
+    # what other programs read
+    a = _read_avi_bi_rgb8(str(out))
+    bih = a["bih"]
+    assert (bih["w"], bih["h"], bih["bpp"], bih["compression"]) == (w, h, 8, 0), bih  # h > 0: bottom-up
+    assert len(a["palette"]) == 256 and all(e == (i, i, i) for i, e in enumerate(a["palette"]))
+    stride = (w + 3) & ~3
+    assert len(a["frames"]) == n and all(len(f) == stride * h for f in a["frames"])
+    got = np.stack([np.frombuffer(f, np.uint8).reshape(h, stride)[:, :w] for f in a["frames"]])
+    if bih["h"] > 0:  # bottom-up DIB
+        got = got[:, ::-1]
+    assert np.array_equal(got, exp)
+
+    # what opngx reads back: the bit-exact check and the analysis source
+    assert np.array_equal(video.decode_video_gray(str(out), w, h), exp)
+    info = probe_video(str(out))
+    assert info.lossless and info.frames == n and (info.width, info.height) == (w, h)
+    assert info.camera_fps == pytest.approx(m.framerate)
+    assert info.pix_fmt == "pal8" and info.palette == bytes(range(256))
+    rd = VideoFrameReader(str(out), info)  # seeks: ffmpeg drops the palette, indices are mapped
+    for k in (0, 7, n - 1):
+        assert np.array_equal(rd.gray(k), exp[k]), k
+    info.palette = None  # a pal8 source whose palette cannot be read: decoded from the start
+    rd2 = VideoFrameReader(str(out), info)
+    for k in (0, n - 1):
+        assert np.array_equal(rd2.gray(k), exp[k]), k
+    dst = tmp_path / "dec.raw"
+    assert decode_range(info, 0, 1, n, str(dst)) == n
+    rec = np.fromfile(dst, np.uint8).reshape(n, 8 + w * h)[:, 8:].reshape(n, h, w)
+    assert np.array_equal(rec, exp)
+
+    # the command line offers it and writes the same layout
+    from opngx import cli
+
+    cpath = tmp_path / "cli.avi"
+    assert cli.main(["video", binp, "-o", str(cpath), "-c", "avi_raw", "--frames", "5",
+                     "--crop", "1,2,33,21"]) == 0
+    c = _read_avi_bi_rgb8(str(cpath))
+    assert (c["bih"]["bpp"], c["bih"]["compression"], len(c["frames"])) == (8, 0, 5)
+
+
+def _fixture_frames(fixture_dir, crop, start, n, raw_mode=False):
+    from opngx.quality import build_lut
+
+    binp = str(fixture_dir / "cam_9.9" / "cam_9.9.bin")
+    m = opngx.probe(binp)
+    lut = np.arange(256, dtype=np.uint8) if raw_mode else np.asarray(build_lut(m.brightness, m.contrast, m.gamma), np.uint8)
+    raw = np.fromfile(binp, np.uint8)
+    x, y, w, h = crop
+    return binp, np.stack([lut[raw[i * m.frame_stride + 8: i * m.frame_stride + 8 + m.width * m.height]
+                               .reshape(m.height, m.width)[y: y + h, x: x + w]] for i in range(start, start + n)])
+
+
+@pytest.mark.parametrize("crop", [(0, 0, 1, 1), (7, 3, 2, 5), (3, 1, 3, 7), (10, 9, 4, 4), (5, 2, 5, 9),
+                                  (0, 0, 64, 48), (1, 0, 63, 1)])
+def test_avi_raw_every_row_padding_and_start(fixture_dir, tmp_path, crop):
+    """cycle 31: widths covering every padding case (w % 4 = 1, 2, 3, 0),
+    1-pixel and 1-row frames, a start offset: the stored rows, the frame
+    order and ffmpeg's reading all equal the source window."""
+    from opngx import video
+
+    if not video.ffmpeg_available():
+        pytest.skip("no ffmpeg")
+    start, n = 13, 9
+    binp, exp = _fixture_frames(fixture_dir, crop, start, n)
+    x, y, w, h = crop
+    out = tmp_path / "p.avi"
+    st = video.render_video(binp, str(out), start=start, count=n, crop=crop, codec="avi_raw", fps=7)
+    assert st["frames_written"] == n
+    a = _read_avi_bi_rgb8(str(out))
+    stride = (w + 3) & ~3
+    assert (a["bih"]["w"], a["bih"]["h"], len(a["frames"])) == (w, h, n)
+    assert all(len(f) == stride * h for f in a["frames"])
+    # cycle 31 review: ffmpeg writes biSizeImage = w*h; the stored frames are stride*h
+    assert a["bih"]["size_image"] == stride * h, a["bih"]
+    got = np.stack([np.frombuffer(f, np.uint8).reshape(h, stride)[::-1, :w] for f in a["frames"]])
+    assert np.array_equal(got, exp)
+    assert np.array_equal(video.decode_video_gray(str(out), w, h), exp)
+
+
+def _write_pal8_avi(path, frames, palette_rgb, audio_first=False):
+    """An 8-bit palette AVI with an arbitrary palette, built like avi_raw."""
+    import subprocess
+
+    from opngx import video
+
+    n, h, w = frames.shape
+    hdr = bytearray(video.bmp8_header(w, h))
+    hdr[54:54 + 1024] = b"".join(bytes((b, g, r, 0)) for (r, g, b) in palette_rgb)
+    pad = ((w + 3) & ~3) - w
+    blob = b"".join(bytes(hdr) + np.pad(f, ((0, 0), (0, pad))).tobytes() for f in frames)
+    ff = video.resolve_ffmpeg()
+    cmd = [ff, "-v", "error", "-y"]
+    if audio_first:  # a WAVEFORMATEX 'strf' comes before the video's
+        cmd += ["-f", "lavfi", "-i", "anullsrc=r=8000:cl=mono"]
+    cmd += ["-f", "image2pipe", "-c:v", "bmp", "-framerate", "25", "-i", "-"]
+    if audio_first:
+        cmd += ["-map", "0:a", "-map", "1:v", "-shortest", "-c:a", "pcm_u8"]
+    cmd += ["-vf", "vflip", "-c:v", "rawvideo", "-flipped_raw_rgb", "1", str(path)]
+    subprocess.run(cmd, input=blob, check=True)
+
+
+def test_pal8_avi_palettes_seek_and_decode_agree(tmp_path):
+    """cycle 31: a pal8 AVI's palette is applied identically by the seeking
+    preview reader, the sequential analysis decoder and the bit-exact check:
+    an inverted grey palette (fast index path), a colour palette (ffmpeg's
+    own grey conversion everywhere, so preview == analysed data), and an
+    audio stream whose WAVEFORMATEX precedes the video format."""
+    from opngx import video
+    from opngx.videosrc import VideoFrameReader, avi_palette_gray, decode_range, probe_video
+
+    if not video.ffmpeg_available():
+        pytest.skip("no ffmpeg")
+    rng = np.random.default_rng(31)
+    n, h, w = 60, 11, 13
+    idx = rng.integers(0, 256, (n, h, w), dtype=np.uint8)
+    inv = [(255 - i,) * 3 for i in range(256)]
+    colour = [(i, (i * 7) % 256, 255 - i) for i in range(256)]
+    cases = {"inv.avi": (inv, False), "colour.avi": (colour, False), "audio.avi": ([(i,) * 3 for i in range(256)], True)}
+    for name, (pal, audio) in cases.items():
+        p = tmp_path / name
+        _write_pal8_avi(p, idx, pal, audio_first=audio)
+        info = probe_video(str(p))
+        assert info.pix_fmt == "pal8" and info.frames == n, (name, info.pix_fmt, info.frames)
+        dst = tmp_path / (name + ".raw")
+        assert decode_range(info, 0, 1, n, str(dst)) == n
+        seq = np.fromfile(dst, np.uint8).reshape(n, 8 + w * h)[:, 8:].reshape(n, h, w)
+        assert np.array_equal(video.decode_video_gray(str(p), w, h), seq), name
+        rd = VideoFrameReader(str(p), info)
+        for k in (0, 1, 30, 59, 2):  # 30 and 59 are past 1 s: input seeks
+            assert np.array_equal(rd.gray(k), seq[k]), (name, k)
+        if name == "colour.avi":
+            assert avi_palette_gray(str(p)) is None and info.palette is None
+        else:
+            lut = np.frombuffer(avi_palette_gray(str(p)), np.uint8)
+            assert np.array_equal(seq, lut[idx]), name  # the palette really is applied
+            if name == "inv.avi":
+                assert np.array_equal(seq, 255 - idx)
+
+
+def test_avi_raw_refuses_other_containers_and_probes_its_pipeline(fixture_dir, tmp_path, monkeypatch):
+    """cycle 31 review: (1) -flipped_raw_rgb exists only in the AVI muxer, so
+    avi_raw written to .mov/.nut came out upside down yet 'lossless': any
+    name but .avi is refused. (2) availability is the real pipeline (BMP
+    input, vflip, the AVI option), not just the rawvideo encoder: an ffmpeg
+    without -flipped_raw_rgb (< 4.4) must not offer the codec."""
+    from opngx import cli, video
+
+    if not video.ffmpeg_available():
+        pytest.skip("no ffmpeg")
+    binp = str(fixture_dir / "cam_9.9" / "cam_9.9.bin")
+    for name in ("x.mov", "x.nut", "x.AVI.mp4", "x"):
+        with pytest.raises(ValueError, match=r"\.avi"):
+            video.render_video(binp, str(tmp_path / name), count=3, codec="avi_raw")
+        assert not (tmp_path / name).exists(), name
+    assert cli.main(["video", binp, "-o", str(tmp_path / "c.mov"), "-c", "avi_raw", "--frames", "3"]) == 1
+    # the CLI reports video errors as a message + exit 1, not a traceback (was: ValueError escaped)
+    assert cli.main(["video", binp, "-o", str(tmp_path / "bad.mp4"), "--crop", "0,0,999,999", "--frames", "2"]) == 1
+    st = video.render_video(binp, str(tmp_path / "UPPER.AVI"), count=3, codec="avi_raw")  # case-insensitive
+    assert st["frames_written"] == 3
+    video._ENC_CACHE.clear()
+    assert video.available_codecs()["avi_raw"]
+    real = video.CODECS["avi_raw"]["args"]
+    monkeypatch.setitem(video.CODECS["avi_raw"], "args",
+                        lambda q, cw, ch, preset: real(q, cw, ch, preset) + ["-no_such_muxer_option", "1"])
+    video._ENC_CACHE.clear()
+    try:
+        assert not video.available_codecs()["avi_raw"]
+    finally:
+        video._ENC_CACHE.clear()
+
+
+def _synthetic_bin(path, w, h, n, seed=1):
+    rng = np.random.default_rng(seed)
+    fr = rng.integers(0, 256, (n, h, w), dtype=np.uint8)
+    with open(path, "wb") as f:
+        for i in range(n):
+            f.write((1000 + 2000 * i).to_bytes(8, "little"))
+            f.write(fr[i].tobytes())
+    return fr
+
+
+@pytest.mark.parametrize("w,h", [(7, 1024), (6, 512), (639, 1024), (8, 1024), (7, 1023)])
+def test_avi_raw_ffmpeg_palette_packet_quirk(tmp_path, w, h):
+    """cycle 32 review: when (row padding) * height == 1024, ffmpeg's AVI
+    muxer takes the rawvideo packet (w*h pixels + 1024-byte palette) for
+    rows that are already padded: unpadded rows + palette went into every
+    frame and the header palette stayed zero, so the file decoded black yet
+    was reported lossless (639x1024 is a crop of a 1280x1024 sensor). opngx
+    now repairs such files in place; the controls must stay exact."""
+    from opngx import video
+
+    if not video.ffmpeg_available():
+        pytest.skip("no ffmpeg")
+    n = 3
+    fr = _synthetic_bin(tmp_path / "r.bin", w, h, n, seed=w * 31 + h)
+    out = tmp_path / "q.avi"
+    st = video.render_video(str(tmp_path / "r.bin"), str(out), mode="raw", width=w, height=h, count=n, fps=5,
+                            codec="avi_raw")
+    assert st["lossless"] and st["frames_written"] == n
+    a = _read_avi_bi_rgb8(str(out))
+    stride = (w + 3) & ~3
+    assert len(a["palette"]) == 256 and all(e == (i, i, i) for i, e in enumerate(a["palette"]))
+    assert len(a["frames"]) == n and all(len(f) == stride * h for f in a["frames"])
+    got = np.stack([np.frombuffer(f, np.uint8).reshape(h, stride)[::-1, :w] for f in a["frames"]])
+    assert np.array_equal(got, fr)
+    assert np.array_equal(video.decode_video_gray(str(out), w, h), fr)
+
+
+def test_avi_raw_is_checked_before_it_is_called_lossless(fixture_dir, tmp_path, monkeypatch):
+    """cycle 32: every avi_raw file is checked after writing (header palette
+    and the first stored frame). A writer that stores the frames wrongly -
+    here simulated by dropping vflip, i.e. upside down - must fail loudly
+    instead of returning lossless=True."""
+    from opngx import video
+
+    if not video.ffmpeg_available():
+        pytest.skip("no ffmpeg")
+    real = video.CODECS["avi_raw"]["args"]
+    monkeypatch.setitem(video.CODECS["avi_raw"], "args",
+                        lambda q, cw, ch, preset: [a for a in real(q, cw, ch, preset) if a not in ("-vf", "vflip")])
+    with pytest.raises(RuntimeError, match="does not hold"):
+        video.render_video(str(fixture_dir / "cam_9.9" / "cam_9.9.bin"), str(tmp_path / "bad.avi"), count=4,
+                           codec="avi_raw")
+
+
+def test_avi_raw_cancel_before_the_first_frame(fixture_dir, tmp_path):
+    """cycle 32 review: cancelling before any frame was written returned a
+    cancelled result for every codec but avi_raw, which raised 'ffmpeg
+    failed' (an AVI fed by an empty BMP pipe has no stream)."""
+    from opngx import video
+
+    if not video.ffmpeg_available():
+        pytest.skip("no ffmpeg")
+    binp = str(fixture_dir / "cam_9.9" / "cam_9.9.bin")
+    for codec in ("ffv1", "avi_raw"):
+        out = tmp_path / f"c{video.CODECS[codec]['ext']}"
+        st = video.render_video(binp, str(out), count=20, codec=codec, should_cancel=lambda: True)
+        assert st["cancelled"] and st["frames_written"] == 0, codec
+        assert not (out.exists() and out.stat().st_size == 0), codec  # no empty husk left behind
+
+
+def test_pal8_seeking_rules_png_fast_and_palette_changes(tmp_path, monkeypatch):
+    """cycle 31 review: only rawvideo loses the palette when ffmpeg seeks, so
+    a PNG-coded pal8 video keeps the fast seeking preview (it was decoded
+    from the start); an AVI whose palette CHANGES mid-stream ('##pc' chunks)
+    must not be previewed with the header palette."""
+    import subprocess
+
+    from opngx import video, videosrc
+    from opngx.videosrc import VideoFrameReader, avi_palette_gray, decode_range, probe_video
+
+    if not video.ffmpeg_available():
+        pytest.skip("no ffmpeg")
+    ff = video.resolve_ffmpeg()
+    rng = np.random.default_rng(7)
+
+    def write(path, idx, pal_of_frame, vargs):
+        n, h, w = idx.shape
+        pad = ((w + 3) & ~3) - w
+        blob = b""
+        for k in range(n):
+            hdr = bytearray(video.bmp8_header(w, h))
+            hdr[54:54 + 1024] = pal_of_frame(k)
+            blob += bytes(hdr) + np.pad(idx[k], ((0, 0), (0, pad))).tobytes()
+        subprocess.run([ff, "-v", "error", "-y", "-f", "image2pipe", "-c:v", "bmp", "-framerate", "25", "-i", "-"]
+                       + vargs + [str(path)], input=blob, check=True)
+
+    grey = lambda inv: b"".join(bytes((255 - i if inv else i,) * 3 + (0,)) for i in range(256))  # noqa: E731
+    seen = []
+    real_run = videosrc.subprocess.run
+
+    def spy(cmd, *a, **k):
+        seen.append(list(cmd))
+        return real_run(cmd, *a, **k)
+
+    # PNG-coded pal8: the seek path, and it is exact
+    idx = rng.integers(0, 256, (60, 9, 11), dtype=np.uint8)
+    p = tmp_path / "png_pal8.mkv"
+    write(p, idx, lambda k: grey(True), ["-c:v", "png", "-pix_fmt", "pal8"])
+    info = probe_video(str(p))
+    assert (info.codec, info.pix_fmt) == ("png", "pal8")
+    monkeypatch.setattr(videosrc.subprocess, "run", spy)
+    rd = VideoFrameReader(str(p), info)
+    assert np.array_equal(rd.gray(55), 255 - idx[55])
+    assert any("-ss" in c for c in seen), "PNG pal8 preview should seek"
+    monkeypatch.setattr(videosrc.subprocess, "run", real_run)
+    # other pal8 codecs, checked one by one (cycle 31): MSRLE keeps its palette
+    # across a seek (fast path); QuickTime SMC loses it (frames came out BLACK
+    # when every non-rawvideo pal8 codec was allowed to seek)
+    encs = subprocess.run([ff, "-hide_banner", "-encoders"], capture_output=True, text=True).stdout
+    for enc, name, must_seek in (("msrle", "msrle.avi", True), ("smc", "smc.mov", False)):
+        if f" {enc} " not in encs:
+            continue
+        idx = rng.integers(0, 256, (90, 12, 16), dtype=np.uint8)
+        p = tmp_path / name
+        write(p, idx, lambda k: grey(True), ["-c:v", enc])
+        info = probe_video(str(p))
+        assert (info.codec, info.pix_fmt) == (enc, "pal8"), (info.codec, info.pix_fmt)
+        seen.clear()
+        monkeypatch.setattr(videosrc.subprocess, "run", spy)
+        got = VideoFrameReader(str(p), info).gray(80)  # 3.2 s in
+        monkeypatch.setattr(videosrc.subprocess, "run", real_run)
+        assert np.array_equal(got, 255 - idx[80]), (name, "black" if not got.any() else "wrong")
+        assert any("-ss" in c for c in seen) == must_seek, name
+    # rawvideo AVI with a palette change after frame 29
+    idx = rng.integers(0, 256, (60, 8, 16), dtype=np.uint8)
+    p = tmp_path / "chg.avi"
+    write(p, idx, lambda k: grey(k >= 30), ["-vf", "vflip", "-c:v", "rawvideo", "-flipped_raw_rgb", "1"])
+    assert open(p, "rb").read().count(b"00pc") >= 1  # ffmpeg really wrote a palette change
+    truth = np.where(np.arange(60)[:, None, None] < 30, idx, 255 - idx)
+    info = probe_video(str(p))
+    assert avi_palette_gray(str(p)) is None and info.palette is None
+    dst = tmp_path / "d.raw"
+    assert decode_range(info, 0, 1, 60, str(dst)) == 60
+    seq = np.fromfile(dst, np.uint8).reshape(60, -1)[:, 8:].reshape(idx.shape)
+    assert np.array_equal(seq, truth)
+    rd = VideoFrameReader(str(p), info)
+    for k in (5, 29, 30, 45, 59):
+        assert np.array_equal(rd.gray(k), truth[k]), k
+
+
+def test_videosrc_stream_parsing_and_palette_reader_edges(tmp_path):
+    """cycle 31: the pixel format is read from ffmpeg's stream line for every
+    codec family, and the palette reader never raises on odd files."""
+    from opngx.videosrc import _pix_fmt_of, avi_palette_gray
+
+    cases = {
+        " ([0][0][0][0] / 0x0000), pal8, 33x21, 25 fps": "pal8",
+        ", bgra, 256x4, 30 fps": "bgra",
+        " (High) (avc1 / 0x31637661), yuv420p(progressive), 256x300": "yuv420p",
+        " (FFV1 / 0x31564646), gray, 64x48": "gray",
+        " (MPNG / 0x474E504D), gray(pc), 17x30": "gray",
+        " (HQ) (apch / 0x68637061), yuv422p10le(tv, progressive), 64x48": "yuv422p10le",
+        " (Baseline) (MJPG / 0x47504A4D), yuvj444p(pc, bt470bg/unknown/unknown), 64x48": "yuvj444p",
+        "": "",
+    }
+    for rest, want in cases.items():
+        assert _pix_fmt_of(rest) == want, (rest, _pix_fmt_of(rest))
+    (tmp_path / "e.avi").write_bytes(b"")
+    (tmp_path / "t.avi").write_bytes(b"RIFF\x10\x00\x00\x00AVI LIST")
+    (tmp_path / "s.avi").write_bytes(b"RIFF\x00\x00\x00\x00AVI " + b"strf" + b"\xff" * 30)
+    (tmp_path / "x.mkv").write_bytes(b"\x1a\x45\xdf\xa3" + bytes(100))
+    for f in ("e.avi", "t.avi", "s.avi", "x.mkv", "missing.avi"):
+        assert avi_palette_gray(str(tmp_path / f)) is None, f
+    assert avi_palette_gray(str(tmp_path)) is None  # a directory
+
+
+def test_metadata_json_valid_for_odd_paths_via_python(fixture_dir, tmp_path):
+    """cycle 30/31: metadata.json written by the native engine through the
+    Python API parses for any path, and carries the crop the studio's
+    Verify reads back (v2.2.0 wrote paths unescaped)."""
+    import json
+    import os
+    import shutil
+
+    if os.name == "nt":
+        pytest.skip("Windows file names cannot hold \\ or \"")
+    from opngx._engine import load_library
+
+    if load_library() is None:
+        pytest.skip("native engine not built")
+    d = tmp_path / 'we\\ird "dir"'
+    d.mkdir()
+    for ext in (".bin", ".footage"):
+        shutil.copy(fixture_dir / "cam_9.9" / f"cam_9.9{ext}", d / f"cam_9.9{ext}")
+    out = tmp_path / "o"
+    st = opngx.extract(str(d / "cam_9.9.bin"), str(out), frames=3, crop=(2, 3, 20, 10), export_metadata=True)
+    assert "python" not in st.backend
+    m = json.loads((out / "metadata.json").read_text(encoding="utf-8"))
+    assert m["source_bin"] == str(d / "cam_9.9.bin")
+    assert m["crop"] == {"x": 2, "y": 3, "w": 20, "h": 10}
+
+
+def test_every_codec_has_studio_text_and_cli_listing(capsys):
+    """cycle 31: a codec added to CODECS shows up with help text in the
+    studio and in `opngx formats` (the studio falls back to blank text)."""
+    from opngx import cli, video
+
+    assert cli.main(["formats"]) == 0
+    listing = capsys.readouterr().out
+    for key in video.CODECS:
+        assert key in listing, key
+    try:
+        import PySide6  # noqa: F401
+    except ImportError:
+        pytest.skip("PySide6 not installed")
+    from opngx.ui import video_ui
+
+    for key in video.CODECS:
+        assert video_ui._HELP.get(key) and video_ui._USE.get(key), key
+
+
+def test_studio_tab_bars_have_no_stray_base_line(tmp_path, monkeypatch):
+    """cycle 31 (user screenshot): a 1-px white line ran across the whole
+    window through the top of the workspace tabs. QTabWidget.setDocumentMode
+    (True) also turns the tab bar's drawBase on, which the stylesheet never
+    styled. Checked in a dark and a light theme, on the workspace tabs and
+    the module editor's file tabs, by pixels right of the last tab."""
+    try:
+        from PySide6 import QtGui, QtWidgets
+    except ImportError:
+        pytest.skip("PySide6 not installed")
+    import glob
+    import os as _os
+
+    _os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+    monkeypatch.setenv("OPNGX_MODULES_DIR", str(tmp_path / "mods"))
+    app = QtWidgets.QApplication.instance() or QtWidgets.QApplication([])
+    from opngx.analysis import builtin
+    from opngx.ui import qt_app, themes
+
+    module = sorted(glob.glob(_os.path.join(_os.path.dirname(builtin.__file__), "[a-z]*.py")))[0]
+
+    def stray_rows(win, tb):
+        img = win.grab().toImage()
+        x = tb.mapTo(win, tb.tabRect(tb.count() - 1).topRight()).x() + 8
+        top = tb.mapTo(win, tb.rect().topLeft()).y()
+        assert x < img.width() - 2, "no free space right of the last tab to inspect"
+        ref = QtGui.QColor(img.pixel(x, top + tb.height() // 2))
+        rows = []
+        for y in range(top, top + tb.height()):
+            c = QtGui.QColor(img.pixel(x, y))
+            if abs(c.red() - ref.red()) + abs(c.green() - ref.green()) + abs(c.blue() - ref.blue()) > 40:
+                rows.append((y - top, c.name()))
+        return rows
+
+    try:
+        for theme in ("Catppuccin Frappé", "Tokyo Day"):
+            qt_app.apply_theme(app, theme)
+            w = qt_app.MainWindow()
+            try:
+                w.resize(1600, 800)
+                w.show()
+                w.module_editor.tabs.open(module, read_only=True)
+                for page, tw in ((3, w.tabs), (4, w.module_editor.tabs.tabs)):
+                    w.tabs.setCurrentIndex(page)
+                    app.processEvents()
+                    assert tw.documentMode() and not tw.tabBar().drawBase(), (theme, page)
+                    assert stray_rows(w, tw.tabBar()) == [], (theme, page, stray_rows(w, tw.tabBar()))
+            finally:
+                w.close()
+    finally:
+        qt_app.apply_theme(app, themes.DEFAULT)
+
+
 def test_studio_v21_tabs_icons_and_no_hang(tmp_path, monkeypatch):
     """v2.1 studio: seven tabs in order, every new tab builds, icons render,
     the logo icon is drawn (no file lookup), and a JPEG 2000 export from a

@@ -2,9 +2,10 @@
 
 No intermediate files: decoded+transformed grayscale frames are piped to
 ffmpeg's rawvideo input and encoded with one of the codecs in `CODECS`
-(H.264, H.265, VP9, AV1, lossless FFV1, ProRes, MJPEG, GIF, or a GPU
-H.264 encoder). The ffmpeg used is the one bundled with the studio, else
-one on PATH.
+(H.264, H.265, VP9, AV1, lossless FFV1, ProRes, MJPEG, uncompressed AVI,
+GIF, or a GPU H.264 encoder). The uncompressed AVI is fed as 8-bit BMPs, the
+only way to give ffmpeg an exact grey palette. The ffmpeg used is the one
+bundled with the studio, else one on PATH.
 """
 
 from __future__ import annotations
@@ -156,6 +157,22 @@ CODECS: dict[str, dict[str, Any]] = {
     "mjpeg": dict(label="Motion-JPEG AVI (frame-accurate, old software)", ext=".avi", encoder="mjpeg", lossless=False,
                   knob=("q", 2, 2, 31, "lower"),
                   args=lambda q, cw, ch, preset: ["-c:v", "mjpeg", "-q:v", str(q), "-pix_fmt", "yuvj444p"]),
+    # cycle 30: the classic 8-bit BI_RGB + grey-palette AVI that ImageJ/Fiji,
+    # MATLAB ('Grayscale AVI') and Windows read. ffmpeg cannot make an exact
+    # grey palette from grey input (its pal8 conversion is lossy), so frames
+    # go in as 8-bit BMPs that carry the identity palette (input="bmp").
+    "avi_raw": dict(label="Uncompressed AVI (lossless, bit-exact; ImageJ, MATLAB)", ext=".avi", encoder="rawvideo",
+                    lossless=True, knob=None, input="bmp",
+                    # -flipped_raw_rgb exists only in the AVI muxer: written to
+                    # .mov/.nut the frames came out upside down yet "lossless"
+                    # (cycle 31 review), so only .avi names are accepted
+                    require_ext=".avi",
+                    # bottom-up rows (positive biHeight): the conventional DIB
+                    # layout every AVI reader handles; ffmpeg's default is top-down.
+                    # -flipped_raw_rgb only changes the header's sign, so the
+                    # rows are flipped by vflip (checked by an independent
+                    # parser in the tests: without vflip every frame is upside down)
+                    args=lambda q, cw, ch, preset: ["-vf", "vflip", "-c:v", "rawvideo", "-flipped_raw_rgb", "1"]),
     "gif": dict(label="Animated GIF (slides, chat; 256 greys)", ext=".gif", encoder="gif", lossless=True,
                 knob=None,
                 args=lambda q, cw, ch, preset: ["-c:v", "gif", "-pix_fmt", "gray", "-loop", "0"]),
@@ -194,11 +211,51 @@ def gpu_encoder() -> Optional[str]:
     return None
 
 
+def _input_args(codec: str, cw: int, ch: int, fps) -> list:
+    """ffmpeg's input side of a render: raw grey frames, or 8-bit BMPs for a
+    codec fed that way (avi_raw). One definition for the render and the probe."""
+    if CODECS[codec].get("input") == "bmp":
+        return ["-f", "image2pipe", "-c:v", "bmp", "-framerate", str(fps), "-i", "-"]
+    return ["-f", "rawvideo", "-pix_fmt", "gray", "-s", f"{cw}x{ch}", "-r", str(fps), "-i", "-"]
+
+
+def _pipeline_works(codec: str) -> bool:
+    """Run the codec's REAL command on 2 tiny frames into a temporary file,
+    once. Needed where the encoder alone proves nothing: avi_raw also needs
+    the bmp decoder, vflip and the AVI muxer's -flipped_raw_rgb (FFmpeg 4.4+)."""
+    key = ("pipeline", codec)
+    if key in _ENC_CACHE:
+        return _ENC_CACHE[key]
+    import os
+    import tempfile
+
+    ff, ok = resolve_ffmpeg(), False
+    if ff:
+        c, w, h = CODECS[codec], 5, 3
+        frame = bmp8_header(w, h) + bytes(((w + 3) & ~3) * h)
+        try:
+            with tempfile.TemporaryDirectory(prefix="opngx_probe_") as td:
+                out = os.path.join(td, "probe" + c["ext"])
+                cmd = [ff, "-hide_banner", "-loglevel", "error", "-y"] + _input_args(codec, w, h, 5)
+                cmd += c["args"](None, w, h, "medium") + [out]
+                r = subprocess.run(cmd, input=frame * 2, capture_output=True, timeout=30, **_popen_kwargs())
+                ok = r.returncode == 0 and os.path.getsize(out) > 0
+        except Exception:  # noqa: BLE001
+            ok = False
+    _ENC_CACHE[key] = ok
+    return ok
+
+
 def available_codecs() -> dict[str, bool]:
     """{codec key: usable with this ffmpeg}. Encoders are probed once."""
     out = {}
     for key, c in CODECS.items():
-        out[key] = gpu_encoder() is not None if key == "h264_gpu" else _encoder_works(c["encoder"])
+        if key == "h264_gpu":
+            out[key] = gpu_encoder() is not None
+        elif c.get("input") == "bmp":
+            out[key] = _pipeline_works(key)
+        else:
+            out[key] = _encoder_works(c["encoder"])
     return out
 
 
@@ -217,13 +274,112 @@ def codec_args(codec: str, quality: Optional[int], cw: int, ch: int, preset: str
     return c["args"](q, cw, ch, preset)
 
 
+def bmp8_header(width: int, height: int) -> bytes:
+    """Header of an 8-bit top-down BMP with the identity grey palette, for
+    frames of `width` x `height` whose rows are padded to 4 bytes. Feeding
+    frames as these BMPs is how `avi_raw` gets an exact grey palette."""
+    import struct
+
+    stride = (int(width) + 3) & ~3
+    img = stride * int(height)
+    off = 14 + 40 + 1024
+    pal = b"".join(bytes((i, i, i, 0)) for i in range(256))
+    return (b"BM" + struct.pack("<IHHI", off + img, 0, 0, off)
+            + struct.pack("<IiiHHIIiiII", 40, int(width), -int(height), 1, 8, 0, img, 2835, 2835, 256, 256) + pal)
+
+
+_GREY_PAL_FILE = b"".join(bytes((i, i, i, 0)) for i in range(256))     # RGBQUADs in the header
+_GREY_PAL_PACKET = b"".join(bytes((i, i, i, 255)) for i in range(256))  # ffmpeg's in-packet palette
+
+
+def _finish_avi_raw(path: str, w: int, h: int, first_frame: bytes, frames: int) -> None:
+    """Make an avi_raw file right, then check it before it is called lossless.
+
+    ffmpeg's rawvideo encoder sends each 8-bit palette frame as w*h pixel
+    bytes + a 1024-byte palette. When (row padding) * h == 1024 that packet
+    has exactly the size of a padded frame, and the AVI muxer stores it as
+    if it were one: every frame chunk holds the UNPADDED rows followed by the
+    palette, and the header palette stays zero (black, scrambled frames; e.g.
+    a 639x1024 crop). Such a file is repaired in place - the chunk sizes do
+    not change, so the indexes stay valid. Every file is then checked (grey
+    header palette, first stored frame == first frame sent) and a mismatch
+    raises instead of returning a 'lossless' file that is not (cycle 32)."""
+    from .videosrc import avi_frame_chunks, avi_video_format
+
+    stride = (w + 3) & ~3
+    frame_bytes = stride * h
+    fmt = avi_video_format(path)
+    if fmt is None:
+        raise RuntimeError(f"the uncompressed AVI does not hold a readable video stream: {path}")
+    off, strf, _pc = fmt
+    pal_off = off + 40
+    if strf[40:40 + 1024] == bytes(1024) and (stride - w) * h == 1024:
+        chunks = list(avi_frame_chunks(path))
+        with open(path, "r+b") as fh:
+            for co, cs in chunks:  # check every chunk before changing any
+                fh.seek(co + w * h)
+                if cs != frame_bytes or fh.read(1024) != _GREY_PAL_PACKET:
+                    raise RuntimeError(f"the uncompressed AVI does not hold the expected frames (chunk at {co})")
+            for co, _cs in chunks:
+                fh.seek(co)
+                rows = fh.read(w * h)
+                fh.seek(co)
+                fh.write(b"".join(rows[r * w:(r + 1) * w] + bytes(stride - w) for r in range(h)))
+            fh.seek(pal_off)
+            fh.write(_GREY_PAL_FILE)
+        strf = strf[:40] + _GREY_PAL_FILE + strf[40 + 1024:]
+    _fix_avi_size_image(path, frame_bytes)
+    # the check: header palette, then the first stored frame (bottom-up rows)
+    bad = strf[40:40 + 1024] != _GREY_PAL_FILE
+    if not bad:
+        walk = avi_frame_chunks(path)
+        co, cs = next(walk, (None, 0))
+        walk.close()  # closes the file now (Windows keeps open files locked)
+        with open(path, "rb") as fh:
+            fh.seek(co or 0)
+            stored = fh.read(cs) if co is not None else b""
+        want = b"".join(first_frame[r * stride:(r + 1) * stride] for r in range(h - 1, -1, -1))
+        bad = cs != frame_bytes or stored != want
+    if bad:
+        raise RuntimeError(f"the uncompressed AVI written by ffmpeg does not hold the frames sent to it "
+                           f"({w}x{h}); please report this with your ffmpeg version: {path}")
+
+
+def _fix_avi_size_image(path: str, frame_bytes: int) -> None:
+    """ffmpeg writes biSizeImage = width*height for an 8-bit AVI, but the
+    stored frames are DWORD-padded rows (stride*height). Readers that trust
+    the field would misread widths that are not a multiple of 4: set it to
+    the real frame size (cycle 31 review). Only an 8-bit BI_RGB header whose
+    field is plainly the unpadded size is touched."""
+    from .videosrc import avi_video_format
+
+    fmt = avi_video_format(path)
+    if fmt is None:
+        return
+    off, strf, _pc = fmt
+    if len(strf) < 40:
+        return
+    w = int.from_bytes(strf[4:8], "little", signed=True)
+    h = int.from_bytes(strf[8:12], "little", signed=True)
+    bpp, comp = int.from_bytes(strf[14:16], "little"), int.from_bytes(strf[16:20], "little")
+    size = int.from_bytes(strf[20:24], "little")
+    if bpp != 8 or comp != 0 or size == frame_bytes or size not in (0, abs(w) * abs(h)):
+        return
+    with open(path, "r+b") as fh:
+        fh.seek(off + 20)
+        fh.write(int(frame_bytes).to_bytes(4, "little"))
+
+
 def decode_video_gray(path: str, width: int, height: int) -> "Any":
     """Decode a video back to (frames, height, width) uint8 grey with the
     same ffmpeg - used to prove the lossless codecs are bit-exact."""
     import numpy as np
 
+    from .videosrc import gray_filters, stream_pix_fmt
+
     ff = resolve_ffmpeg()
-    r = subprocess.run([ff, "-v", "error", "-i", str(path), "-f", "rawvideo", "-pix_fmt", "gray", "-"],
+    r = subprocess.run([ff, "-v", "error", "-i", str(path)] + gray_filters(stream_pix_fmt(str(path)))
+                       + ["-f", "rawvideo", "-pix_fmt", "gray", "-"],
                        capture_output=True, check=True, **_popen_kwargs())
     a = np.frombuffer(r.stdout, np.uint8)
     return a.reshape(-1, height, width)
@@ -357,6 +513,10 @@ def render_video(
     codec's knob), None = its default. Returns stats."""
     if codec not in CODECS:
         raise ValueError(f"unknown codec '{codec}' (choose from {', '.join(CODECS)})")
+    need = CODECS[codec].get("require_ext")
+    if need and Path(out_path).suffix.lower() != need:
+        raise ValueError(f"the {CODECS[codec]['label'].split(' (')[0]} export must be written to a {need} file, "
+                         f"not '{Path(out_path).name}'")
     if not ffmpeg_available():
         raise RuntimeError(
             "ffmpeg was not found on PATH — required for video rendering.\n"
@@ -412,22 +572,10 @@ def render_video(
             "ffmpeg was not found (bundled copy missing and not on PATH).\n"
             "Reinstall opngx, or install ffmpeg and try again."
         )
-    cmd = [
-        ffmpeg_bin,
-        "-y",
-        "-loglevel",
-        "error",
-        "-f",
-        "rawvideo",
-        "-pix_fmt",
-        "gray",
-        "-s",
-        f"{cw}x{ch}",
-        "-r",
-        str(fps),
-        "-i",
-        "-",
-    ]
+    bmp_in = CODECS[codec].get("input") == "bmp"
+    if bmp_in:  # avi_raw: 8-bit BMPs carrying the identity grey palette
+        bmp_hdr, bmp_pad = bmp8_header(cw, ch), ((cw + 3) & ~3) - cw
+    cmd = [ffmpeg_bin, "-y", "-loglevel", "error"] + _input_args(codec, cw, ch, fps)
     # 4:2:0 codecs need even dimensions; a hand-dragged crop is odd half the
     # time and ffmpeg refused it outright (cycle 23): codec_args pads ONE
     # black column/row rather than trimming, so every selected pixel is kept.
@@ -454,6 +602,7 @@ def render_video(
 
     t0 = time.perf_counter()
     written = 0
+    first_frame = b""  # avi_raw: the first frame as sent, to check the written file
     try:
         # Streaming pipeline: translate chunk k+1 on the workers while
         # chunk k streams into ffmpeg, RAM bounded to a few chunks.
@@ -483,6 +632,12 @@ def render_video(
             # 1.3x a numpy LUT gather on real 256x300 footage
             flat = np.ascontiguousarray(win).tobytes().translate(lut)
             fb = cw * ch
+            if bmp_in:
+                if bmp_pad:  # BMP rows are padded to 4 bytes
+                    a = np.frombuffer(flat, np.uint8).reshape(-1, ch, cw)
+                    flat = np.pad(a, ((0, 0), (0, 0), (0, bmp_pad))).tobytes()
+                    fb = (cw + bmp_pad) * ch
+                return chunk_idx, [bmp_hdr + flat[k * fb : (k + 1) * fb] for k in range(e0 - s0)]
             return chunk_idx, [flat[k * fb : (k + 1) * fb] for k in range(e0 - s0)]
 
         inflight = deque()
@@ -504,6 +659,8 @@ def render_video(
                 if proc.stdin and not proc.stdin.closed:
                     try:
                         for blob in pieces:
+                            if bmp_in and written == 0:
+                                first_frame = blob[len(bmp_hdr):]  # padded rows, top-down
                             proc.stdin.write(blob)
                             written += 1
                     except (BrokenPipeError, OSError):
@@ -531,6 +688,14 @@ def render_video(
     dt = time.perf_counter() - t0
     out_path = Path(out)
     cancelled = bool(should_cancel and should_cancel())
+    if cancelled and written == 0:
+        # nothing was written: a cancellation, not an error, for every codec.
+        # An AVI fed by an empty BMP pipe has no stream and ffmpeg refuses it
+        # (cycle 32 review); remove what such a failed run leaves behind.
+        if rc != 0 and out_path.exists():
+            out_path.unlink()
+        return {"frames_written": 0, "seconds": dt, "output": str(out), "cancelled": True,
+                "fps_effective": 0.0, "codec": codec, "lossless": bool(CODECS[codec]["lossless"])}
     if (
         rc != 0
         or not out_path.exists()
@@ -541,6 +706,8 @@ def render_video(
         raise RuntimeError(
             f"ffmpeg failed (rc={rc}, frames={written}): {err or 'no output produced'}"
         )
+    if bmp_in:
+        _finish_avi_raw(str(out), cw, ch, first_frame, written)
     return {
         "frames_written": written,
         "seconds": dt,

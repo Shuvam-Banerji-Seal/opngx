@@ -237,16 +237,15 @@ static int cmd_extract(int argc, char **argv) {
     opngx_job_allow_mixed(job, allow_mixed);
     int rc = opngx_job_run(job);
     print_stats(opngx_job_stats(job));
+    /* the job's own message must be printed BEFORE the job is freed; `err`
+     * is this function's buffer and outlives it (cycle 32: the old strncpy
+     * copy of `err` was redundant and broke -Werror RelWithDebInfo builds) */
     const char *joberr = opngx_job_errstr(job);
-    char errtxt[512] = "";
-    strncpy(errtxt, err, sizeof errtxt - 1);
+    if (rc != 0 && rc != 2)
+        fprintf(stderr, "opngx: error: %s\n", joberr[0] ? joberr : (err[0] ? err : "run failed"));
     opngx_job_free(job);
     if (rc == 2) { fprintf(stderr, "opngx: cancelled\n"); return 130; }
-    if (rc != 0) {
-        fprintf(stderr, "opngx: error: %s\n",
-                joberr[0] ? joberr : (errtxt[0] ? errtxt : "run failed"));
-        return 1;
-    }
+    if (rc != 0) return 1;
     return 0;
 }
 
@@ -439,13 +438,7 @@ static int cmd_batch(int argc, char **argv) {
 
 /* ---- verify ---- */
 static void json_print_str(const char *s) {
-    putchar('"');
-    for (const unsigned char *p = (const unsigned char *)s; *p; p++) {
-        if (*p == '"' || *p == '\\') { putchar('\\'); putchar(*p); }
-        else if (*p < 0x20) printf("\\u%04x", *p);
-        else putchar(*p);
-    }
-    putchar('"');
+    opngx_json_fputs(stdout, s);  /* one escaper for every JSON output (util.c) */
 }
 
 static int cmd_verify(int argc, char **argv) {
@@ -635,10 +628,15 @@ static int cmd_info(int argc, char **argv) {
             printf("footage:      not available (%s)\n", footage);
         }
         if (bin) {
-            FILE *fp = port_fopen_u8(bin, "rb");
-            if (fp) {
-                fseek(fp, 0, SEEK_END); long sz = ftell(fp); fclose(fp);
-                printf("bin_size:     %ld bytes\n", sz);
+            /* 64-bit size. v2.2.0 used ftell(), whose `long` is 32-bit on
+             * Windows: every real recording (> 2 GiB) printed a negative size
+             * and capacity there. A mapping cannot size a 0-byte file, so the
+             * size comes from the file system (cycle 30/31). */
+            long long sz = (long long)port_file_size(bin);
+            if (sz < 0) {
+                printf("bin_size:     unreadable (%s)\n", bin);
+            } else {
+                printf("bin_size:     %lld bytes\n", sz);
                 if (ft.resolution_x && ft.resolution_y) {
                     long long stride = 8 + (long long)ft.resolution_x*ft.resolution_y;
                     printf("frame_stride: %lld => capacity %lld frames\n",

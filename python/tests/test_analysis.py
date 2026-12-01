@@ -1075,7 +1075,7 @@ def test_an_video_source_matches_the_recording(recs, tmp_path):
 
     _d, (ring_bin, ring_t), _spot = recs
     ref = oa.analyze(ring_bin, ["motion_tracking"], start=2, stride=3)["motion_tracking"]
-    for codec in ("ffv1", "gif", "h264"):
+    for codec in ("ffv1", "gif", "h264", "avi_raw"):
         out = tmp_path / f"ring_{codec}{V.CODECS[codec]['ext']}"
         V.render_video(ring_bin, str(out), mode="raw", codec=codec, fps=25)
         vi = probe_video(str(out))
@@ -1105,14 +1105,16 @@ def test_an_video_source_matches_the_recording(recs, tmp_path):
     assert (vi.coded_width, vi.coded_height, vi.width, vi.height) == (62, 60, 61, 59)
     res = oa.analyze(str(out), ["luminosity"], stride=7)["luminosity"]
     assert len(res) == len(range(0, 120, 7))
-    # preview reader: exact frames of a lossless video, anywhere in it
-    out = tmp_path / "ring_ffv1.mkv"
-    rd = VideoFrameReader(str(out))
+    # preview reader: exact frames of a lossless video, anywhere in it. The
+    # AVI (cycle 31) is the hard case: frames past 1 s are reached by an
+    # input seek, after which ffmpeg has lost the AVI's palette
     with open(ring_bin, "rb") as fh:
         raw = fh.read()
-    for i in (0, 1, 59, 119, 3):
-        want = np.frombuffer(raw, np.uint8, 140 * 120, i * (8 + 140 * 120) + 8).reshape(120, 140)
-        assert np.array_equal(rd.gray(i), want), i
+    for name in ("ring_ffv1.mkv", "ring_avi_raw.avi"):
+        rd = VideoFrameReader(str(tmp_path / name))
+        for i in (0, 1, 59, 119, 3):
+            want = np.frombuffer(raw, np.uint8, 140 * 120, i * (8 + 140 * 120) + 8).reshape(120, 140)
+            assert np.array_equal(rd.gray(i), want), (name, i)
 
 
 def test_an_video_in_the_analyze_tab(recs, tmp_path):

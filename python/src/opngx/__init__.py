@@ -21,7 +21,7 @@ from .video import (
     resolve_transform,
 )
 
-__version__ = "2.2.0"
+__version__ = "2.3.0"
 
 
 def engine_diagnostics() -> list[str]:

@@ -699,6 +699,7 @@ class EditorTabs(QtWidgets.QWidget):
         self.tabs.setTabsClosable(True)
         self.tabs.setMovable(True)
         self.tabs.setDocumentMode(True)
+        self.tabs.tabBar().setDrawBase(False)  # no stray base line (see qt_app workspaces)
         self.tabs.tabCloseRequested.connect(self.close_tab)
         self.tabs.currentChanged.connect(lambda *_: self.currentChanged.emit())
         v.addWidget(self.tabs, 1)

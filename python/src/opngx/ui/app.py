@@ -680,7 +680,8 @@ GPU
         T(
             pe,
             "Filename prefix",
-            "Files become prefix + 5-digit index + extension,\ne.g. brow_00000.Png — matching vendor naming.",
+            "Files become prefix + frame index + extension,\ne.g. brow_00000.Png — matching vendor naming.\n"
+            "5 digits, or as many as the last frame needs (6 above 100,000 frames).",
         )
         T(ee, "Extension", 'Default ".Png" reproduces the vendor capital-P convention.')
         T(oe, "Output directory", "Where the PNGs (and sidecar exports) are written.")

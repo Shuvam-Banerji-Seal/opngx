@@ -108,7 +108,7 @@ Three things differ from a `.bin`:
 | | `.bin` | video |
 |---|---|---|
 | **time** (`time_s`) | the camera clock in every frame header | a frame rate: see below |
-| **pixel values** | the sensor's, exact | exact only for **lossless** codecs (FFV1, GIF, PNG/raw video); H.264, H.265, VP9, AV1, ProRes and JPEG change them |
+| **pixel values** | the sensor's, exact | exact only for **lossless** codecs (FFV1, GIF, uncompressed AVI, PNG/raw video); H.264, H.265, VP9, AV1, ProRes and JPEG change them |
 | **curve** | raw or display (B/C/G) | as decoded: the curve was applied when the video was made |
 
 - **Time.** A video only knows its playback rate (often 25–60 fps), not the
