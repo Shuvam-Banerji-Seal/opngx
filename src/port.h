@@ -59,6 +59,28 @@ int port_write_whole_file(const char *path, const void *buf, size_t n);
 void port_set_hidden(const char *path, int hidden);
 int port_write_whole_file_t(const char *path, const void *buf, size_t n, int64_t mtime_ms);
 
+/* Frames past PORT_LINK_FROM, written without an 8.3 short name (cycle 34).
+ *
+ * NTFS gives every file created under a long name a second, unique 8.3 name
+ * (SQ1A2B~1.PNG) by trying candidates until one is free. Frame names differ
+ * only in their number, so the candidates run out: ~10 tries per file at
+ * 200,000 files, ~20,000 at 1.2 million, ~100,000 at 1.3 million, one thread
+ * at a time. A 1,500,000-frame extraction fell to 5 frames/s at frame
+ * 1,254,800 with the disk idle. A name added as a hard link gets no short
+ * name ([MS-FSA] FileLinkInformation), so each such frame is written under a
+ * short temporary name, linked to its real one, and the temporary removed.
+ *
+ * open:  NULL when not needed or not possible here (short names off, exFAT,
+ *        a share without hard links, not Windows): write the plain way.
+ * write: `tag` must be unique among the frames being written at one time.
+ *        Falls back to the plain way for a file that cannot be linked. */
+#define PORT_LINK_FROM 100000
+typedef struct port_linkdir port_linkdir;
+port_linkdir *port_linkdir_open(const char *out_dir);
+int port_linkdir_write(port_linkdir *l, uint32_t tag, const char *path,
+                       const void *buf, size_t n, int64_t mtime_ms);
+void port_linkdir_close(port_linkdir *l);
+
 /* mkdir -p equivalent. Returns 0 on success (or already exists). */
 int port_mkdir_p(const char *path);
 

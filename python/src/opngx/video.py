@@ -1,7 +1,9 @@
 """Video rendering — stream LUT-mapped frames straight into ffmpeg.
 
-No intermediate files: decoded+transformed grayscale frames are piped to
-ffmpeg's rawvideo input and encoded with one of the codecs in `CODECS`
+Transformed grayscale frames are piped to ffmpeg's rawvideo input. Long
+renders run several encoders at once, each on one consecutive part of the
+recording, and join the parts in order (`_render_parts`); the parts live in a
+hidden folder next to the output until then. The codecs are in `CODECS`
 (H.264, H.265, VP9, AV1, lossless FFV1, ProRes, MJPEG, uncompressed AVI,
 GIF, or a GPU H.264 encoder). The uncompressed AVI is fed as 8-bit BMPs, the
 only way to give ffmpeg an exact grey palette. The ffmpeg used is the one
@@ -12,6 +14,7 @@ from __future__ import annotations
 
 import shutil
 import subprocess
+import threading
 import time
 from pathlib import Path
 from typing import Any, Callable, Optional
@@ -128,25 +131,25 @@ def _even_pad(cw: int, ch: int) -> list:
 
 
 CODECS: dict[str, dict[str, Any]] = {
-    "h264": dict(label="H.264 MP4 (plays everywhere)", ext=".mp4", encoder="libx264", lossless=False,
+    "h264": dict(label="H.264 MP4 (plays everywhere)", ext=".mp4", encoder="libx264", parts=True, lossless=False,
                  knob=("CRF", 18, 0, 51, "lower"),
                  args=lambda q, cw, ch, preset: _even_pad(cw, ch) + ["-c:v", "libx264", "-preset", preset, "-crf", str(q),
                                                                      "-pix_fmt", "yuv420p", "-movflags", "+faststart"]),
-    "h265": dict(label="H.265/HEVC MP4 (about half the size of H.264)", ext=".mp4", encoder="libx265", lossless=False,
+    "h265": dict(label="H.265/HEVC MP4 (about half the size of H.264)", ext=".mp4", encoder="libx265", parts=True, lossless=False,
                  knob=("CRF", 22, 0, 51, "lower"),
                  args=lambda q, cw, ch, preset: _even_pad(cw, ch) + ["-c:v", "libx265", "-preset", preset, "-crf", str(q),
                                                                      "-pix_fmt", "yuv420p", "-tag:v", "hvc1",
                                                                      "-x265-params", "log-level=error", "-movflags", "+faststart"]),
-    "vp9": dict(label="VP9 WebM (open, for the web)", ext=".webm", encoder="libvpx-vp9", lossless=False,
+    "vp9": dict(label="VP9 WebM (open, for the web)", ext=".webm", encoder="libvpx-vp9", parts=True, lossless=False,
                 knob=("CRF", 30, 0, 63, "lower"),
                 args=lambda q, cw, ch, preset: _even_pad(cw, ch) + ["-c:v", "libvpx-vp9", "-crf", str(q), "-b:v", "0",
                                                                     "-row-mt", "1", "-deadline", "good", "-cpu-used", "2",
                                                                     "-pix_fmt", "yuv420p"]),
-    "av1": dict(label="AV1 MKV (smallest, slow to encode)", ext=".mkv", encoder="libaom-av1", lossless=False,
+    "av1": dict(label="AV1 MKV (smallest, slow to encode)", ext=".mkv", encoder="libaom-av1", parts=True, lossless=False,
                 knob=("CRF", 30, 0, 63, "lower"),
                 args=lambda q, cw, ch, preset: _even_pad(cw, ch) + ["-c:v", "libaom-av1", "-crf", str(q), "-b:v", "0",
                                                                     "-cpu-used", "6", "-row-mt", "1", "-pix_fmt", "yuv420p"]),
-    "ffv1": dict(label="FFV1 MKV (lossless, bit-exact archive)", ext=".mkv", encoder="ffv1", lossless=True,
+    "ffv1": dict(label="FFV1 MKV (lossless, bit-exact archive)", ext=".mkv", encoder="ffv1", parts=True, lossless=True,
                  knob=None,
                  args=lambda q, cw, ch, preset: ["-c:v", "ffv1", "-level", "3", "-g", "1", "-slices", "16",
                                                  "-slicecrc", "1", "-pix_fmt", "gray"]),
@@ -154,7 +157,7 @@ CODECS: dict[str, dict[str, Any]] = {
                    knob=None,
                    args=lambda q, cw, ch, preset: _even_pad(cw, ch) + ["-c:v", "prores_ks", "-profile:v", "3",
                                                                        "-pix_fmt", "yuv422p10le", "-vendor", "apl0"]),
-    "mjpeg": dict(label="Motion-JPEG AVI (frame-accurate, old software)", ext=".avi", encoder="mjpeg", lossless=False,
+    "mjpeg": dict(label="Motion-JPEG AVI (frame-accurate, old software)", ext=".avi", encoder="mjpeg", parts=True, lossless=False,
                   knob=("q", 2, 2, 31, "lower"),
                   args=lambda q, cw, ch, preset: ["-c:v", "mjpeg", "-q:v", str(q), "-pix_fmt", "yuvj444p"]),
     # cycle 30: the classic 8-bit BI_RGB + grey-palette AVI that ImageJ/Fiji,
@@ -486,6 +489,244 @@ class FrameReader:
         self._mm = None
 
 
+# --------------------------------------------------------------------------
+# Rendering on every core (cycle 35)
+#
+# One encoder cannot fill a modern processor with small frames: measured on 16
+# threads, H.264 kept 3-6 of them busy, VP9 and AV1 about 2. So a long render is
+# cut into consecutive parts; every worker encodes one part with its own
+# single-threaded ffmpeg and takes the next part as soon as it is done. The
+# parts are joined by number, never by the order they finished in, and the
+# joined file is compared with the parts before it is accepted.
+# --------------------------------------------------------------------------
+# A part must be worth starting an encoder for (~50 ms): at least x264/x265's
+# own keyframe distance, so parts add no size, and 8 million pixels.
+_PART_MIN, _PART_PIXELS = 250, 8_000_000
+
+
+def _feed_ffmpeg(cmd, s0, s1, block, step, cancel_now, on_frames=None, total=0, ahead=3):
+    """Run one ffmpeg on frames s0..s1, fed in order. Returns (frames fed,
+    exit code, its messages, the first block's bytes)."""
+    import tempfile
+    from collections import deque
+    from concurrent.futures import ThreadPoolExecutor
+
+    # stderr goes to a temp file: a PIPE nobody reads until the end blocks
+    # ffmpeg (and so this writer) once it holds ~64 KB of messages
+    errf = tempfile.TemporaryFile()
+    proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stderr=errf, **_popen_kwargs())
+    written, head = 0, b""
+    ranges = iter([(a, min(a + step, s1)) for a in range(s0, s1, step)])
+    try:
+        # `ahead` blocks are prepared while this thread writes; the deque
+        # hands them over in frame order whatever order they finish in
+        with ThreadPoolExecutor(max_workers=max(1, ahead)) as ex:
+            waiting = deque()
+
+            def more():
+                r = next(ranges, None)
+                if r is not None:
+                    waiting.append((r, ex.submit(block, *r)))
+
+            for _ in range(ahead + 1):
+                more()
+            while waiting and not cancel_now():
+                (a, b), fut = waiting.popleft()
+                data = fut.result()
+                more()
+                if not written:
+                    head = data
+                try:
+                    proc.stdin.write(data)
+                except (BrokenPipeError, OSError):
+                    # ffmpeg exited early (bad output path/container, read-only
+                    # folder...): stop feeding and report ITS message instead
+                    # of "Broken pipe" / "[Errno 22] Invalid argument"
+                    break
+                written += b - a
+                if on_frames:
+                    on_frames(written, total)
+    finally:
+        try:
+            proc.stdin.close()
+        except Exception:  # noqa: BLE001 - the pipe may already be broken
+            pass
+        # no timeout: slow codecs (AV1, VP9) legitimately need minutes to
+        # flush after the last frame; the old 60 s limit raised mid-flush
+        rc = proc.wait()
+        errf.seek(0)
+        err = errf.read().decode(errors="replace")[-800:]
+        errf.close()
+    return written, rc, err, head
+
+
+def _part_workers(cw: int, ch: int) -> int:
+    """How many encoders to run at once: one per core, but never more than
+    half of the free memory holds (measured: up to ~90 MB + 230 bytes/pixel)."""
+    import os
+
+    from .sysmon import mem_available
+
+    cores = os.cpu_count() or 1
+    free = mem_available()
+    return min(cores, int(free / 2 // (90e6 + 230 * cw * ch))) if free else min(cores, 4)
+
+
+class _Packets:
+    """The video packets of a file in stored order, read back by ffmpeg
+    without decoding: display time and size + checksum of each."""
+
+    def __init__(self, path: str):
+        self.tb = 0.0  # seconds per timestamp unit
+        self._p = subprocess.Popen([resolve_ffmpeg(), "-v", "error", "-i", path, "-map", "0:v:0", "-c", "copy",
+                                    "-f", "framecrc", "-"], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                                   bufsize=1 << 20, **_popen_kwargs())
+        self._lines = self._packet_lines()
+
+    def _packet_lines(self):
+        for line in self._p.stdout:  # "stream, dts, pts, duration, size, checksum[, ...]"
+            if not line.startswith(b"#"):
+                yield line
+            elif line.startswith(b"#tb"):
+                num, den = line.split(b":")[1].split(b"/")
+                self.tb = int(num) / int(den)
+
+    def take(self, k=None):
+        """(timestamps, digest of sizes and checksums) of the next k packets."""
+        import hashlib
+        from itertools import islice
+
+        rows = [ln.split(b",", 6) for ln in islice(self._lines, k)]
+        what = b"".join([r[4] + r[5].strip() for r in rows])
+        return [int(r[2]) for r in rows], hashlib.sha1(what).digest()
+
+    def close(self) -> None:
+        self._p.stdout.close()
+        self._p.wait()
+
+
+def _fingerprint(path: str):
+    """(packets, digest) of one part."""
+    r = _Packets(path)
+    try:
+        times, digest = r.take()
+    finally:
+        r.close()
+    return len(times), digest
+
+
+def _joined_in_order(joined: str, parts: list, fps) -> bool:
+    """True only if `joined` holds every part's packets, in the parts' order,
+    and frame k is shown at k/fps. `parts` = the parts' _fingerprint()s."""
+    r, first = _Packets(joined), 0
+    try:
+        for frames, digest in parts:
+            times, got = r.take(frames)
+            if len(times) != frames or got != digest:
+                return False
+            times.sort()  # B-frames are stored out of display order
+            if any(abs(t * r.tb - j / fps) > 1.5 * r.tb + 1e-6 for j, t in enumerate(times, first)):
+                return False
+            first += frames
+        return not r.take(1)[0]
+    finally:
+        r.close()
+
+
+def _render_parts(cmd, codec, out, fps, n, cw, ch, block, step, progress, cancel_now):
+    """Encode frames 0..n in parts on all cores and join them into `out`.
+    Returns (frames written, exit code, messages), or None when one encoder
+    should do the whole render: a short one, too little memory, or anything
+    unexpected - the plain path then produces the file or the real error."""
+    import os
+    import shutil as _sh
+    import tempfile
+    from concurrent.futures import ThreadPoolExecutor, wait
+
+    workers = _part_workers(cw, ch)
+    n_parts = min(n // max(_PART_MIN, _PART_PIXELS // (cw * ch)), workers * 4)
+    if workers < 2 or n_parts < 4:
+        return None
+    if n_parts > workers:  # whole rounds: no last round with one part and idle cores
+        n_parts -= n_parts % workers
+    try:
+        tmp = tempfile.mkdtemp(prefix=".opngx-parts-", dir=os.path.dirname(os.path.abspath(out)))
+    except OSError:
+        return None
+    ext = os.path.splitext(out)[1]
+    edges = [i * n // n_parts for i in range(n_parts + 1)]
+    names = [f"p{i:05d}{ext}" for i in range(n_parts)]  # numbered by position in the recording
+    one = ["-threads", "1"]
+    if codec == "h265":  # x265 has its own thread pools
+        i = cmd.index("-x265-params") + 1
+        cmd = cmd[:i] + [cmd[i] + ":pools=none:frame-threads=1"] + cmd[i + 1 :]
+    fed = [0] * n_parts
+    failed = threading.Event()
+
+    def encode(i: int):
+        if failed.is_set() or cancel_now():
+            return 0, None
+
+        def on_frames(k, _total):
+            fed[i] = k
+
+        path = os.path.join(tmp, names[i])
+        w, rc, _err, _head = _feed_ffmpeg(
+            cmd[:-1] + one + [path], edges[i], edges[i + 1], block, step,
+            lambda: failed.is_set() or cancel_now(), on_frames, ahead=1)
+        mark = _fingerprint(path) if w and not rc else (0, b"")  # here, so all cores share the reading
+        if rc or mark[0] != w or (w < edges[i + 1] - edges[i] and not cancel_now()):
+            failed.set()
+        return w, mark
+
+    try:
+        with ThreadPoolExecutor(max_workers=workers) as ex:
+            try:
+                futs = [ex.submit(encode, i) for i in range(n_parts)]
+                left, shown = set(futs), 0
+                while left:
+                    _d, left = wait(left, timeout=0.1)
+                    now = sum(fed)
+                    if progress and now > shown:
+                        shown = now
+                        progress(now, n)
+                res = [f.result() for f in futs]
+            except BaseException:
+                failed.set()  # let the running encoders end before raising
+                raise
+        if failed.is_set():
+            return None
+        # a cancelled render keeps the frames from the start up to the first gap
+        good = []
+        for i, (w, mark) in enumerate(res):
+            if w:
+                good.append((names[i], mark))
+            if w < edges[i + 1] - edges[i]:
+                break
+        if not good:
+            return 0, 0, ""
+        lst = os.path.join(tmp, "parts.txt")
+        with open(lst, "w", encoding="ascii") as f:
+            f.write("ffconcat version 1.0\n")
+            for name, (w, _digest) in good:
+                f.write(f"file {name}\nduration {w / fps:.9f}\n")
+        # auto_convert 0: copy every packet untouched (ffmpeg would otherwise
+        # repeat H.264's headers at each joint)
+        join = [cmd[0], "-y", "-loglevel", "error", "-f", "concat", "-safe", "0", "-auto_convert", "0",
+                "-i", lst, "-map", "0:v:0", "-c", "copy"]
+        for opt in ("-movflags", "-tag:v", "-vendor", "-metadata"):
+            if opt in cmd:
+                join += [opt, cmd[cmd.index(opt) + 1]]
+        r = subprocess.run(join + [out], capture_output=True, **_popen_kwargs())
+        if r.returncode or not _joined_in_order(out, [fp for _name, fp in good], fps):
+            return None
+        return sum(w for _name, (w, _digest) in good), 0, ""
+    except (OSError, RuntimeError, ValueError):
+        return None
+    finally:
+        _sh.rmtree(tmp, ignore_errors=True)
+
+
 def render_video(
     bin_path: str,
     out_path: str,
@@ -589,101 +830,45 @@ def render_video(
     if cam > 0:
         cmd += ["-metadata", "comment=" + export_tag(cam, cw, ch, start)]
     cmd += [str(out)]
-    # stderr goes to a temp file: a PIPE nobody reads until the end blocks
-    # ffmpeg (and so this writer) once it holds ~64 KB of messages
-    import tempfile as _tf
+    # A read-only memmap viewed as (frames, stride) turns the crop into one
+    # strided slice + one bytes.translate per block; v1.7.0 built every
+    # cropped frame from `ch` separate Python byte slices (cycle 23).
+    frames_arr = np.memmap(bin_path, dtype=np.uint8, mode="r",
+                           shape=(meta.capacity_frames, meta.frame_stride))
+    fb = (len(bmp_hdr) + (cw + bmp_pad) * ch) if bmp_in else cw * ch
 
-    errf = _tf.TemporaryFile()
-    proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stderr=errf, **_popen_kwargs())
+    def block(s0: int, s1: int) -> bytes:
+        """Frames s0..s1 of this render exactly as ffmpeg reads them."""
+        px = frames_arr[start + s0 : start + s1, 8 : 8 + W * H]
+        flat = np.ascontiguousarray(px.reshape(-1, H, W)[:, cy : cy + ch, cx : cx + cw]).tobytes().translate(lut)
+        if not bmp_in:
+            return flat
+        a = np.zeros((s1 - s0, fb), np.uint8)  # BMP rows are padded to 4 bytes
+        a[:, : len(bmp_hdr)] = np.frombuffer(bmp_hdr, np.uint8)
+        a[:, len(bmp_hdr) :].reshape(s1 - s0, ch, cw + bmp_pad)[:, :, :cw] = np.frombuffer(flat, np.uint8).reshape(-1, ch, cw)
+        return a.tobytes()
 
-    import os
-    from collections import deque
-    from concurrent.futures import ThreadPoolExecutor
+    # blocks of at most 16 MB: v2.3.0 cut every render into 2 x cores chunks,
+    # so a 1,500,000-frame recording took gigabytes of RAM per chunk and
+    # showed no progress until a whole one was encoded (cycle 35)
+    step = max(1, min(16_000_000 // fb, n // 32))
+    stop = threading.Event()
+
+    def cancel_now() -> bool:
+        if not stop.is_set() and should_cancel is not None and should_cancel():
+            stop.set()
+        return stop.is_set()
 
     t0 = time.perf_counter()
-    written = 0
     first_frame = b""  # avi_raw: the first frame as sent, to check the written file
-    try:
-        # Streaming pipeline: translate chunk k+1 on the workers while
-        # chunk k streams into ffmpeg, RAM bounded to a few chunks.
-        # A read-only memmap viewed as (frames, stride) turns the crop into
-        # one strided slice + one LUT gather per chunk; v1.7.0 built every
-        # cropped frame from `ch` separate Python byte slices (cycle 23).
-        frames_arr = np.memmap(
-            bin_path,
-            dtype=np.uint8,
-            mode="r",
-            shape=(meta.capacity_frames, meta.frame_stride),
-        )
-        nth = max(1, os.cpu_count() or 1)
-        n_chunks = min(n, nth * 2)
-        chunk_sz = max(1, n // n_chunks)
-        max_inflight = 4  # bounds RAM to ~4 chunks
-
-        def work(chunk_idx: int):
-            if should_cancel is not None and should_cancel():
-                return chunk_idx, None
-            s0 = chunk_idx * chunk_sz
-            e0 = s0 + chunk_sz if chunk_idx < n_chunks - 1 else n
-            px = frames_arr[start + s0 : start + e0, 8 : 8 + W * H]
-            win = px.reshape(-1, H, W)[:, cy : cy + ch, cx : cx + cw]
-            # one contiguous gather of the window, then ONE bytes.translate
-            # for the whole chunk: measured 1.8x the v1.7.0 per-row feed and
-            # 1.3x a numpy LUT gather on real 256x300 footage
-            flat = np.ascontiguousarray(win).tobytes().translate(lut)
-            fb = cw * ch
-            if bmp_in:
-                if bmp_pad:  # BMP rows are padded to 4 bytes
-                    a = np.frombuffer(flat, np.uint8).reshape(-1, ch, cw)
-                    flat = np.pad(a, ((0, 0), (0, 0), (0, bmp_pad))).tobytes()
-                    fb = (cw + bmp_pad) * ch
-                return chunk_idx, [bmp_hdr + flat[k * fb : (k + 1) * fb] for k in range(e0 - s0)]
-            return chunk_idx, [flat[k * fb : (k + 1) * fb] for k in range(e0 - s0)]
-
-        inflight = deque()
-        next_chunk = 0
-        cancelled = False
-        pipe_broken = False
-        with ThreadPoolExecutor(max_workers=nth) as ex:
-            while next_chunk < n_chunks and len(inflight) < max_inflight:
-                inflight.append(ex.submit(work, next_chunk))
-                next_chunk += 1
-            while inflight:
-                _, pieces = inflight.popleft().result()
-                if next_chunk < n_chunks:
-                    inflight.append(ex.submit(work, next_chunk))
-                    next_chunk += 1
-                if pieces is None:
-                    cancelled = True
-                    break
-                if proc.stdin and not proc.stdin.closed:
-                    try:
-                        for blob in pieces:
-                            if bmp_in and written == 0:
-                                first_frame = blob[len(bmp_hdr):]  # padded rows, top-down
-                            proc.stdin.write(blob)
-                            written += 1
-                    except (BrokenPipeError, OSError):
-                        # ffmpeg exited early (bad output path/container,
-                        # read-only folder...): stop feeding and report ITS
-                        # message below instead of "Broken pipe" /
-                        # "[Errno 22] Invalid argument"
-                        pipe_broken = True
-                if pipe_broken:
-                    break
-                if progress:
-                    progress(min(written, n), n)
-                if should_cancel is not None and should_cancel():
-                    cancelled = True
-                    break
-    finally:
-        try:
-            proc.stdin.close()
-        except Exception:  # noqa: BLE001 - the pipe may already be broken
-            pass
-        # no timeout: slow codecs (AV1, VP9) legitimately need minutes to
-        # flush after the last frame; the old 60 s limit raised mid-flush
-        rc = proc.wait()
+    done = None
+    if CODECS[codec].get("parts"):
+        done = _render_parts(cmd, codec, str(out), fps, n, cw, ch, block, step, progress, cancel_now)
+    if done is not None:
+        written, rc, err = done
+    else:
+        written, rc, err, head = _feed_ffmpeg(cmd, 0, n, block, step, cancel_now, progress, n)
+        first_frame = head[len(bmp_hdr) : fb] if bmp_in else b""
 
     dt = time.perf_counter() - t0
     out_path = Path(out)
@@ -701,8 +886,6 @@ def render_video(
         or not out_path.exists()
         or (out_path.stat().st_size == 0 and not cancelled)
     ):
-        errf.seek(0)
-        err = errf.read().decode(errors="replace")[-800:]
         raise RuntimeError(
             f"ffmpeg failed (rc={rc}, frames={written}): {err or 'no output produced'}"
         )

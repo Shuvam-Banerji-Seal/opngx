@@ -162,22 +162,23 @@ void port_set_hidden(const char *path, int hidden) {
     free(wp);
 }
 
-int port_write_whole_file_t(const char *path, const void *buf, size_t n, int64_t mtime_ms) {
-    wchar_t *wp = win_wpath(path);
-    if (!wp) return -1;
+/* Write a whole file and set its time. Returns 0, or -1 with the Win32 error
+ * in *err (may be NULL). `disp` is CREATE_ALWAYS or TRUNCATE_EXISTING. */
+static int win_write(const wchar_t *wp, DWORD disp, const void *buf, size_t n,
+                     int64_t mtime_ms, DWORD *err) {
     /* NOT_CONTENT_INDEXED: in an indexed folder (Documents, Desktop, ...)
      * Windows Search would otherwise index each of the tens of thousands of
      * frames as they land, competing with the extraction for CPU and disk */
-    HANDLE fh = CreateFileW(wp, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS,
+    HANDLE fh = CreateFileW(wp, GENERIC_WRITE, 0, NULL, disp,
                             FILE_ATTRIBUTE_NORMAL | FILE_ATTRIBUTE_NOT_CONTENT_INDEXED, NULL);
-    free(wp);
-    if (fh == INVALID_HANDLE_VALUE) return -1;
+    if (fh == INVALID_HANDLE_VALUE) { if (err) *err = GetLastError(); return -1; }
     size_t off = 0;
     while (off < n) {
         DWORD chunk = (n - off > 0x40000000u) ? 0x40000000u : (DWORD)(n - off);
         DWORD written = 0;
         if (!WriteFile(fh, (const char *)buf + off, chunk, &written, NULL) ||
             written != chunk) {
+            if (err) *err = GetLastError();
             CloseHandle(fh);
             return -1;
         }
@@ -192,6 +193,113 @@ int port_write_whole_file_t(const char *path, const void *buf, size_t n, int64_t
     }
     CloseHandle(fh);
     return 0;
+}
+
+int port_write_whole_file_t(const char *path, const void *buf, size_t n, int64_t mtime_ms) {
+    wchar_t *wp = win_wpath(path);
+    if (!wp) return -1;
+    int rc = win_write(wp, CREATE_ALWAYS, buf, n, mtime_ms, NULL);
+    free(wp);
+    return rc;
+}
+
+/* ---- frames without 8.3 short names (see port.h) ---- */
+struct port_linkdir { char dir[1200]; };
+
+static int win_find(const char *path, WIN32_FIND_DATAW *fd) {
+    wchar_t *wp = win_wpath(path);
+    if (!wp) return -1;
+    HANDLE h = FindFirstFileW(wp, fd);
+    free(wp);
+    if (h == INVALID_HANDLE_VALUE) return -1;
+    FindClose(h);
+    return 0;
+}
+
+/* Does a linked file really come out right in this folder: no short name, and
+ * the size and time shown by a directory listing already correct? Asked of
+ * the file system itself, so nothing is assumed about drives, network shares
+ * or Windows versions. */
+static int win_links_work(port_linkdir *l, const char *out_dir) {
+    static const char data[4099] = "opngx";       /* > 4 KB: a non-resident file, as real frames */
+    const int64_t when = 1000000000000LL;         /* 2001-09-09, visibly not "now" */
+    char path[1200];
+    if (snprintf(path, sizeof path, "%s/.opngx-link-check-%08lX", out_dir,
+                 (unsigned long)GetCurrentProcessId()) >= (int)sizeof path) return 0;
+    if (port_linkdir_write(l, 0, path, data, sizeof data, when)) return 0;
+    WIN32_FIND_DATAW fd;
+    int ok = 0;
+    if (win_find(path, &fd) == 0) {
+        ULONGLONG t = ((ULONGLONG)fd.ftLastWriteTime.dwHighDateTime << 32) | fd.ftLastWriteTime.dwLowDateTime;
+        ok = fd.cAlternateFileName[0] == 0 && fd.nFileSizeHigh == 0 && fd.nFileSizeLow == sizeof data &&
+             t == (ULONGLONG)when * 10000ULL + 116444736000000000ULL;
+    }
+    wchar_t *wp = win_wpath(path);
+    if (wp) { DeleteFileW(wp); free(wp); }
+    return ok;
+}
+
+port_linkdir *port_linkdir_open(const char *out_dir) {
+    /* OPNGX_FRAME_LINKS: 0 = never, 1 = always (tests). Not getenv: that sees
+     * this C runtime's copy, not what a host process (Python) set later. */
+    char env[4] = "";
+    GetEnvironmentVariableA("OPNGX_FRAME_LINKS", env, sizeof env);
+    if (!strcmp(env, "0")) return NULL;
+    int force = !strcmp(env, "1");
+    port_linkdir *l = (port_linkdir *)calloc(1, sizeof *l);
+    if (!l) return NULL;
+    /* one folder per run: two runs may write into the same output folder */
+    int len = snprintf(l->dir, sizeof l->dir, "%s/.opngx-tmp-%08lX%08lX", out_dir,
+                       (unsigned long)GetCurrentProcessId(), (unsigned long)GetTickCount());
+    wchar_t *wp = len < (int)sizeof l->dir ? win_wpath(l->dir) : NULL;
+    BOOL made = wp && CreateDirectoryW(wp, NULL);
+    free(wp);
+    if (!made) { free(l); return NULL; }
+    port_set_hidden(l->dir, 1);
+    if (!force) {
+        WIN32_FIND_DATAW fd;
+        /* this folder's own name is not 8.3: it got a short name only if the
+         * file system makes them here */
+        if (win_find(l->dir, &fd) || fd.cAlternateFileName[0] == 0 || !win_links_work(l, out_dir)) {
+            port_linkdir_close(l);
+            return NULL;
+        }
+    }
+    return l;
+}
+
+int port_linkdir_write(port_linkdir *l, uint32_t tag, const char *path,
+                       const void *buf, size_t n, int64_t mtime_ms) {
+    char tmp[1232];
+    snprintf(tmp, sizeof tmp, "%s/%08lX.TMP", l->dir, (unsigned long)tag);   /* a legal 8.3 name */
+    wchar_t *wp = win_wpath(path), *wt = win_wpath(tmp);
+    int rc = -1;
+    if (wp && wt) {
+        DWORD e = 0;
+        rc = win_write(wp, TRUNCATE_EXISTING, buf, n, mtime_ms, &e);   /* re-run: keep the file's name */
+        if (rc && e == ERROR_FILE_NOT_FOUND) {
+            if (win_write(wt, CREATE_ALWAYS, buf, n, mtime_ms, NULL) == 0 &&
+                CreateHardLinkW(wp, wt, NULL)) rc = 0;
+            DeleteFileW(wt);
+        }
+        if (rc) rc = win_write(wp, CREATE_ALWAYS, buf, n, mtime_ms, NULL);   /* the plain way */
+    }
+    free(wp); free(wt);
+    return rc;
+}
+
+void port_linkdir_close(port_linkdir *l) {
+    if (!l) return;
+    wchar_t *wp = win_wpath(l->dir);
+    if (wp) {
+        /* a virus scanner may hold a deleted file for a moment */
+        for (int k = 0; k < 20 && !RemoveDirectoryW(wp) && GetLastError() == ERROR_DIR_NOT_EMPTY; k++) {
+            if (k == 10) port_remove_flat_dir(l->dir);
+            Sleep(25);
+        }
+        free(wp);
+    }
+    free(l);
 }
 
 int port_write_whole_file(const char *path, const void *buf, size_t n) {
@@ -569,6 +677,15 @@ void port_unmap_file(opngx_mapped_file *m) {
 }
 
 void port_set_hidden(const char *path, int hidden) { (void)path; (void)hidden; }
+
+/* 8.3 short names exist only on Windows */
+port_linkdir *port_linkdir_open(const char *out_dir) { (void)out_dir; return NULL; }
+int port_linkdir_write(port_linkdir *l, uint32_t tag, const char *path,
+                       const void *buf, size_t n, int64_t mtime_ms) {
+    (void)l; (void)tag;
+    return port_write_whole_file_t(path, buf, n, mtime_ms);
+}
+void port_linkdir_close(port_linkdir *l) { (void)l; }
 
 int port_write_whole_file_t(const char *path, const void *buf, size_t n, int64_t mtime_ms) {
     int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);

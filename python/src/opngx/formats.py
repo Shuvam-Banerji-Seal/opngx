@@ -126,8 +126,8 @@ def _proc_chunk(args) -> int:
     """Process-pool worker (JPEG 2000: Pillow holds the GIL while encoding
     it, so threads ran one at a time - measured 0.9x on 16 threads)."""
     (bin_path, out_dir, key, width, height, stride, start, i0, i1, crop, lut8, prefix, suffix, quality,
-     width_n, base_ms) = args
-    from ._naming import frame_name, stamp
+     width_n, base_ms, links) = args
+    from ._naming import frame_name, write_frame
     raw = np.memmap(bin_path, dtype=np.uint8, mode="r")
     cx, cy, cw, ch = crop
     info = FORMATS[key]
@@ -136,8 +136,7 @@ def _proc_chunk(args) -> int:
         o = (start + i) * stride + 8
         f = raw[o : o + width * height].reshape(height, width)[cy : cy + ch, cx : cx + cw]
         fp = Path(out_dir, frame_name(prefix, start + i, width_n, suffix))
-        fp.write_bytes(_encode(lut8[f], info, quality))
-        stamp(fp, base_ms, i)
+        write_frame(fp, _encode(lut8[f], info, quality), start + i, base_ms, i, links)
     return i1 - i0
 
 
@@ -160,9 +159,11 @@ def extract_python_format(
     jobs: int = 0,
     progress: Optional[Callable[[int, int], None]] = None,
     should_cancel: Optional[Callable[[], bool]] = None,
+    links: Optional[str] = None,
 ) -> dict:
-    """Write frames start..start+count in a Pillow/numpy format. Returns
-    {"frames_written", "seconds", "cancelled", "paths"}."""
+    """Write frames start..start+count in a Pillow/numpy format. `links` is
+    _naming.link_dir_open()'s folder. Returns {"frames_written", "seconds",
+    "cancelled", "paths"}."""
     from concurrent.futures import ThreadPoolExecutor
 
     info = get(fmt)
@@ -177,7 +178,7 @@ def extract_python_format(
     frames = raw[: nframes_file * stride].reshape(nframes_file, stride)
     t0 = time.perf_counter()
     lut8 = np.asarray(lut8, dtype=np.uint8)
-    from ._naming import frame_name, mtime_base_ms, name_width, stamp
+    from ._naming import frame_name, mtime_base_ms, name_width, write_frame
 
     width_n = name_width(nframes_file)  # same names as the engine writes
     base_ms = mtime_base_ms(count)
@@ -218,7 +219,7 @@ def extract_python_format(
         workers = jobs or os.cpu_count() or 1
         chunk = 32
         args = [(bin_path, str(out), info.key, width, height, stride, start, i0, min(count, i0 + chunk),
-                 (cx, cy, cw, ch), lut8.tolist(), prefix, suffix, quality, width_n, base_ms)
+                 (cx, cy, cw, ch), lut8.tolist(), prefix, suffix, quality, width_n, base_ms, links)
                 for i0 in range(0, count, chunk)]
         finished = set()
         pool = ProcessPoolExecutor(max_workers=workers)
@@ -258,8 +259,7 @@ def extract_python_format(
             w8 = window(i0, i1)
             for k in range(i1 - i0):
                 fp = out / frame_name(prefix, start + i0 + k, width_n, suffix)
-                fp.write_bytes(_encode(w8[k], info, quality))
-                stamp(fp, base_ms, i0 + k)
+                write_frame(fp, _encode(w8[k], info, quality), start + i0 + k, base_ms, i0 + k, links)
             return i1 - i0
 
         with ThreadPoolExecutor(max_workers=workers) as pool:

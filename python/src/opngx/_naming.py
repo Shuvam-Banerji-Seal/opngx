@@ -43,6 +43,99 @@ def stamp(path, base_ms: int, i: int) -> None:
 
 
 # ---------------------------------------------------------------------------
+# Frames without 8.3 short names - the same rule as the engine (src/port.h,
+# port_linkdir): NTFS searches for a free 8.3 name for every file created
+# under a long name, and past ~1 million frames in one folder that search
+# takes 0.2 s per file. A name added as a hard link gets no short name.
+# ---------------------------------------------------------------------------
+LINK_FROM = 100_000  # PORT_LINK_FROM
+
+
+def _find(path: str):
+    """(short name, size, mtime in 100 ns ticks) as a directory listing shows them."""
+    import ctypes
+    from ctypes import wintypes
+
+    k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    k32.FindFirstFileW.argtypes = [wintypes.LPCWSTR, ctypes.POINTER(wintypes.WIN32_FIND_DATAW)]
+    k32.FindFirstFileW.restype = wintypes.HANDLE
+    k32.FindClose.argtypes = [wintypes.HANDLE]
+    fd = wintypes.WIN32_FIND_DATAW()
+    h = k32.FindFirstFileW(str(path), ctypes.byref(fd))
+    if h is None or h == wintypes.HANDLE(-1).value:
+        raise FileNotFoundError(path)
+    k32.FindClose(h)
+    t = (fd.ftLastWriteTime.dwHighDateTime << 32) | fd.ftLastWriteTime.dwLowDateTime
+    return fd.cAlternateFileName, (fd.nFileSizeHigh << 32) | fd.nFileSizeLow, t
+
+
+def link_dir_open(out_dir, end_index: int):
+    """A temporary folder for write_frame(), or None to write the plain way
+    (few frames, not Windows, short names off, or hard links not usable)."""
+    env = os.environ.get("OPNGX_FRAME_LINKS")
+    if os.name != "nt" or end_index <= LINK_FROM or env == "0":
+        return None
+    d = os.path.join(str(out_dir), f".opngx-tmp-{os.getpid():08X}{time.monotonic_ns() & 0xFFFFFFFF:08X}")
+    check = os.path.join(str(out_dir), f".opngx-link-check-{os.getpid():08X}")
+    try:
+        os.makedirs(d)
+    except OSError:
+        return None
+    _set_hidden(d, True)
+    if env == "1":
+        return d
+    try:
+        ok = False
+        if _find(d)[0]:  # short names are made here: does a linked file avoid one?
+            write_frame(check, b"opngx".ljust(4099, b"\0"), LINK_FROM, 1_000_000_000_000, 0, d)
+            ok = _find(check) == ("", 4099, 1_000_000_000_000 * 10_000 + 116444736000000000)
+    except OSError:
+        ok = False
+    try:
+        os.remove(check)
+    except OSError:
+        pass
+    if ok:
+        return d
+    link_dir_close(d)
+    return None
+
+
+def write_frame(path, blob: bytes, index: int, base_ms: int, i: int, link_dir=None) -> None:
+    """Write frame `index` of the recording, the i-th of this run, and stamp it."""
+    path = str(path)
+    if link_dir and index >= LINK_FROM and not os.path.exists(path):
+        tmp = os.path.join(link_dir, f"{index & 0xFFFFFFFF:08X}.TMP")  # a legal 8.3 name
+        try:
+            with open(tmp, "wb") as fh:
+                fh.write(blob)
+            stamp(tmp, base_ms, i)
+            os.link(tmp, path)
+            return
+        except OSError:
+            pass  # the plain way
+        finally:
+            try:
+                os.remove(tmp)
+            except OSError:
+                pass
+    with open(path, "wb") as fh:
+        fh.write(blob)
+    stamp(path, base_ms, i)
+
+
+def link_dir_close(link_dir) -> None:
+    if link_dir:
+        import shutil
+
+        for _ in range(20):  # a virus scanner may hold a deleted file for a moment
+            shutil.rmtree(link_dir, ignore_errors=True)
+            if not os.path.isdir(link_dir):
+                break
+            time.sleep(0.025)
+
+
+# ---------------------------------------------------------------------------
 # Output-folder guard - the same record the C engine writes (src/extract.c,
 # output_guard), so engine and Python paths recognise each other's runs.
 # ---------------------------------------------------------------------------

@@ -1,0 +1,60 @@
+name: NTFS scale
+
+# By hand only (~1 h): 1,500,000 frames into one folder on real NTFS, with and
+# without the 8.3-name fix of v2.3.1. See tests/ntfs_scale.py.
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  extract:
+    runs-on: windows-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {name: "fixed", links: "", minutes: 45}
+          - {name: "as v2.3.0", links: "0", minutes: 45}
+    name: ${{ matrix.name }}
+    defaults:
+      run:
+        shell: msys2 {0}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: msys2/setup-msys2@v2
+        with:
+          update: false
+          install: >-
+            git mingw-w64-x86_64-gcc mingw-w64-x86_64-cmake
+            mingw-w64-x86_64-ninja make
+      - name: Build the engine
+        run: |
+          git clone --depth 1 --branch v1.22 https://github.com/ebiggers/libdeflate.git /tmp/ld
+          cmake -S /tmp/ld -B /tmp/ldb -G Ninja -DCMAKE_BUILD_TYPE=Release \
+            -DLIBDEFLATE_BUILD_SHARED_LIB=OFF -DLIBDEFLATE_BUILD_TESTS=OFF
+          cmake --build /tmp/ldb -j
+          mkdir -p vendor/win
+          cp /tmp/ld/libdeflate.h vendor/win/
+          find /tmp/ldb -name 'libdeflate.a' -exec cp {} vendor/win/ \;
+          cmake -S . -B build-win -DCMAKE_TOOLCHAIN_FILE=cmake/x86_64-w64-mingw32.cmake \
+            -DCMAKE_BUILD_TYPE=Release -DLIBDEFLATE_LIB=$PWD/vendor/win/libdeflate.a \
+            -DLIBDEFLATE_INC=$PWD/vendor/win -DOPNGX_WITH_ZLIB=OFF -G Ninja
+          cmake --build build-win -j
+      - name: Extract 1,500,000 frames
+        shell: pwsh
+        env:
+          OPNGX_FRAME_LINKS: ${{ matrix.links }}
+        run: |
+          fsutil 8dot3name query C:
+          python -m pip install --quiet numpy
+          python tests/ntfs_scale.py build-win/opngx-engine.exe C:\opngx-scale 1500000 ${{ matrix.minutes }}
+          $code = $LASTEXITCODE
+          cmd /c "dir /x C:\opngx-scale\out\*_0099999.Png C:\opngx-scale\out\*_0100000.Png"
+          if ("${{ matrix.links }}" -eq "0") { exit 0 }   # the slow run is the comparison
+          exit $code

@@ -69,6 +69,28 @@ Notes:
 - **Without the C engine** (sdist installs), the pure-Python fallback writes the
   same bit-exact files for every lossless format, only slower.
 
+## Very long recordings on Windows
+
+Windows gives every file with a long name a second, hidden 8.3 name
+(`SQ1A2B~1.PNG`) and must find a free one for each new file. In a folder of
+frames that search explodes after about 1.1 million files: up to v2.3.0, a
+1,500,000-frame extraction dropped to about 5 frames per second near frame
+1,250,000, with the disk idle. opngx now writes frames from number 100,000 on
+without an 8.3 name where the drive allows it. Names, contents, order and the
+single folder are unchanged.
+
+If an extraction still slows down like this, switch 8.3 names off for that
+drive (Command Prompt as administrator; existing files keep theirs), then run
+the same extraction again into the same folder:
+
+```
+fsutil 8dot3name set C: 1
+```
+
+For a million frames or more, one *Uncompressed AVI* (bit-exact, opens in
+ImageJ) or a *NumPy stack* is also far easier to copy and open than a folder of
+images.
+
 ## Video codecs
 
 All videos are made by the **ffmpeg bundled with the studio** (on Windows, the
@@ -88,6 +110,14 @@ gyan.dev 7.1 build, so nothing needs installing). Measured on 120 frames of
 | Motion-JPEG (q 2) | .avi | lossy | 12 | 40.9 dB | 7.0 | 2,209 |
 | H.264 on the GPU | .mp4 | lossy | - | - | - | NVIDIA / Intel / AMD when present |
 
+- **All cores, frames in order:** long H.264, H.265, VP9, AV1, FFV1 and
+  Motion-JPEG renders are cut into consecutive parts. Every core encodes one
+  part and takes the next as soon as it is done. The parts are joined by their
+  position in the recording, and the joined file is checked frame by frame
+  against them; if anything differs, the video is encoded again in one piece.
+  Until the join, the parts need as much free disk space as the video itself.
+  Measured on 16 threads, against v2.3.0: VP9 and AV1 about 3× faster, H.264
+  1.3-1.8×, the others 1.1-1.4×.
 - **Lossy codecs and the same image:** inter-frame codecs (H.264/H.265/VP9/AV1)
   compress static scenes to almost nothing, hence < 1 KiB per frame.
 - **Odd crop sizes:** 4:2:0 codecs need even sizes, so they get one black

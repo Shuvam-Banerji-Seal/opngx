@@ -95,8 +95,8 @@ def cpu_percent() -> float | None:
     return _last_value
 
 
-def mem_percent() -> float | None:
-    """Used physical memory percent (0..100)."""
+def _memory() -> tuple[int, int] | None:
+    """(total, available) physical memory in bytes."""
     if os.name == "nt":
         try:
             import ctypes
@@ -119,7 +119,7 @@ def mem_percent() -> float | None:
             if ctypes.windll.kernel32.GlobalMemoryStatusEx(  # type: ignore[attr-defined]
                 ctypes.byref(stat)
             ):
-                return float(stat.dwMemoryLoad)
+                return int(stat.ullTotalPhys), int(stat.ullAvailPhys)
         except Exception:
             return None
     try:
@@ -127,14 +127,25 @@ def mem_percent() -> float | None:
         with open("/proc/meminfo") as f:
             for line in f:
                 k, _, v = line.partition(":")
-                info[k.strip()] = int(v.strip().split()[0])
+                info[k.strip()] = int(v.strip().split()[0]) * 1024
         total = info.get("MemTotal", 0)
-        avail = info.get("MemAvailable", info.get("MemFree", 0))
         if total > 0:
-            return max(0.0, min(100.0, (total - avail) / total * 100.0))
+            return total, info.get("MemAvailable", info.get("MemFree", 0))
     except (OSError, ValueError, IndexError):
         pass
     return None
+
+
+def mem_percent() -> float | None:
+    """Used physical memory percent (0..100)."""
+    m = _memory()
+    return max(0.0, min(100.0, (m[0] - m[1]) / m[0] * 100.0)) if m and m[0] else None
+
+
+def mem_available() -> int | None:
+    """Physical memory free for use, in bytes."""
+    m = _memory()
+    return m[1] if m else None
 
 
 def snapshot() -> dict[str, float | None]:

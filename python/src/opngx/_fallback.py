@@ -194,7 +194,7 @@ def extract_frames(
     user_ext = "" if (ext == ".Png" and fmt != "png") else (ext or "")
     jobs = jobs or os.cpu_count() or 1
     done = 0
-    from ._naming import frame_name, mtime_base_ms, name_width, stamp
+    from ._naming import frame_name, link_dir_close, link_dir_open, mtime_base_ms, name_width, write_frame
 
     width_n = name_width(os.path.getsize(bin_path) // max(1, stride))
     base_ms = mtime_base_ms(num_frames)
@@ -239,30 +239,32 @@ def extract_frames(
     ]
     from .formats import _processes_usable
 
-    if jobs > 1 and num_frames > 32:
-        # processes only when the workers can import __main__ (a frozen app or
-        # a script file); from stdin / -c the pool crashed (Python 3.14's
-        # forkserver), so use threads there - zlib releases the GIL anyway
-        pool_cls = ProcessPoolExecutor if _processes_usable() else ThreadPoolExecutor
-        with pool_cls(max_workers=jobs) as ex:
-            for frame_index, (fext, blob) in ex.map(_render_frame, args, chunksize=16):
+    links = link_dir_open(out, start + num_frames)
+    try:
+        if jobs > 1 and num_frames > 32:
+            # processes only when the workers can import __main__ (a frozen app or
+            # a script file); from stdin / -c the pool crashed (Python 3.14's
+            # forkserver), so use threads there - zlib releases the GIL anyway
+            pool_cls = ProcessPoolExecutor if _processes_usable() else ThreadPoolExecutor
+            with pool_cls(max_workers=jobs) as ex:
+                for frame_index, (fext, blob) in ex.map(_render_frame, args, chunksize=16):
+                    fp = out / frame_name(prefix, frame_index, width_n, user_ext or fext)
+                    write_frame(fp, blob, frame_index, base_ms, frame_index - start, links)
+                    done += 1
+                    if progress:
+                        progress(done)
+                    if cancelled is not None and cancelled():
+                        break
+        else:
+            for a in args:
+                frame_index, (fext, blob) = _render_frame(a)
                 fp = out / frame_name(prefix, frame_index, width_n, user_ext or fext)
-                fp.write_bytes(blob)
-                stamp(fp, base_ms, frame_index - start)
+                write_frame(fp, blob, frame_index, base_ms, frame_index - start, links)
                 done += 1
                 if progress:
                     progress(done)
                 if cancelled is not None and cancelled():
                     break
-    else:
-        for a in args:
-            frame_index, (fext, blob) = _render_frame(a)
-            fp = out / frame_name(prefix, frame_index, width_n, user_ext or fext)
-            fp.write_bytes(blob)
-            stamp(fp, base_ms, frame_index - start)
-            done += 1
-            if progress:
-                progress(done)
-            if cancelled is not None and cancelled():
-                break
+    finally:
+        link_dir_close(links)
     return {"frames_written": done, "backend": "python-fallback"}

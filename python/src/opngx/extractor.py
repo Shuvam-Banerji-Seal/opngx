@@ -430,6 +430,7 @@ class Extractor:
     ) -> ExtractStats:
         """WebP / JPEG 2000 / NumPy stack: same pixels, Pillow or numpy
         writes them (v2.1)."""
+        from . import _naming
         from . import formats as _formats
         from .quality import build_lut
 
@@ -437,15 +438,19 @@ class Extractor:
         n = frames if frames is not None else self.meta.capacity_frames - start
         n = max(0, min(n, self.meta.capacity_frames - start))
         quality = max(1, min(100, int(quality)))
-        res = _formats.extract_python_format(
-            self.meta.bin_path, str(out_dir), fmt=finfo.key,
-            width=self.meta.width, height=self.meta.height,
-            stride=self.meta.frame_stride, start=start, count=n, lut8=lut,
-            bit_depth=bit_depth if 16 in finfo.bit_depths else 8,
-            quality=quality if finfo.key == "webp" else 100, crop=crop,
-            prefix=prefix, ext=None if ext in ("", ".Png") else ext, jobs=jobs,
-            progress=progress, should_cancel=should_cancel,
-        )
+        links = None if finfo.key == "npy" else _naming.link_dir_open(out_dir, start + n)
+        try:
+            res = _formats.extract_python_format(
+                self.meta.bin_path, str(out_dir), fmt=finfo.key,
+                width=self.meta.width, height=self.meta.height,
+                stride=self.meta.frame_stride, start=start, count=n, lut8=lut,
+                bit_depth=bit_depth if 16 in finfo.bit_depths else 8,
+                quality=quality if finfo.key == "webp" else 100, crop=crop,
+                prefix=prefix, ext=None if ext in ("", ".Png") else ext, jobs=jobs,
+                progress=progress, should_cancel=should_cancel, links=links,
+            )
+        finally:
+            _naming.link_dir_close(links)
         written = res["frames_written"]
         dt = res["seconds"]
         if export_timestamps:

@@ -1317,3 +1317,219 @@ def test_frame_number_width_follows_the_recording_for_any_length(tmp_path, nativ
         names[path] = got
     if len(names) == 2:
         assert names["native"] == names["fallback"]
+
+
+# ---------------------------------------------------------------------------
+# cycle 34: a 1,500,000-frame extraction on Windows fell to 5 frames/s at
+# frame 1,254,800. NTFS gives each long-named file a unique 8.3 name, and
+# past ~1 million frames in one folder the search for a free one explodes.
+# Frames from LINK_FROM on are therefore written without a short name.
+# ---------------------------------------------------------------------------
+def _is_wine() -> bool:
+    import ctypes
+
+    return os.name == "nt" and hasattr(ctypes.windll.ntdll, "wine_get_version")
+
+
+@pytest.mark.skipif(os.name != "nt", reason="8.3 short names exist only on Windows")
+@pytest.mark.parametrize("switch", ["", "1"])
+@pytest.mark.parametrize("path,fmt", [("native", "png"), ("native", "tif"), ("fallback", "png"), ("python", "webp")])
+def test_windows_frames_past_100000_have_no_short_name(tmp_path, native_available, monkeypatch, path, fmt, switch):
+    from opngx import _naming
+
+    if path == "native" and not native_available:
+        pytest.skip("no engine")
+    if path == "fallback":
+        import opngx.extractor as ex_mod
+
+        monkeypatch.setattr(ex_mod, "load_library", lambda: None)
+    binp = _tiny_long_recording(tmp_path, n=100_040)
+    first, n = _naming.LINK_FROM - 10, 50
+    kw = dict(start=first, frames=n, mode="raw", fmt=fmt, jobs=4)
+    monkeypatch.setenv("OPNGX_FRAME_LINKS", "0")
+    opngx.extract(binp, str(tmp_path / "plain"), **kw)
+    monkeypatch.setenv("OPNGX_FRAME_LINKS", switch)
+    out = tmp_path / "out"
+    for run in ("new files", "re-run over them"):
+        opngx.extract(binp, str(out), **kw)
+        names = sorted(p.name for p in out.iterdir())
+        assert names == sorted(p.name for p in (tmp_path / "plain").iterdir()), run  # nothing left behind
+        frames = [x for x in names if x.startswith("brow_")]
+        assert len(frames) == n
+        for x in frames:
+            assert (out / x).read_bytes() == (tmp_path / "plain" / x).read_bytes(), (run, x)
+            assert os.stat(out / x).st_nlink == 1, (run, x)
+        shown = [_naming._find(out / x) for x in frames]  # what Explorer shows
+        assert [s[1] for s in shown] == [(out / x).stat().st_size for x in frames], run
+        assert [b[2] - a[2] for a, b in zip(shown, shown[1:])] == [10_000] * (n - 1), run  # 1 ms apart
+    if _is_wine():
+        return  # Wine shows an invented short name for every long one
+    if not shown[0][0]:
+        assert not os.environ.get("CI"), "short names are off here: CI must test where they are on"
+        pytest.skip("this volume makes no short names")
+    assert all(s[0] for s in shown[:10]) and not any(s[0] for s in shown[10:]), [s[0] for s in shown]
+
+
+def test_write_frame_links_replaces_and_falls_back(tmp_path, monkeypatch):
+    from opngx._naming import LINK_FROM, write_frame
+
+    links = tmp_path / "links"
+    links.mkdir()
+    calls = []
+    real_link = os.link
+    monkeypatch.setattr(os, "link", lambda a, b: (calls.append(os.path.basename(a)), real_link(a, b)))
+
+    def put(index, blob, i=7):
+        fp = tmp_path / f"brow_{index}.Png"
+        write_frame(fp, blob, index, 1_600_000_000_000, i, str(links))
+        assert fp.read_bytes() == blob and fp.stat().st_nlink == 1
+        assert fp.stat().st_mtime_ns == (1_600_000_000_000 + i) * 1_000_000
+        assert not list(links.iterdir())
+
+    put(LINK_FROM - 1, b"plain")
+    assert calls == []
+    put(LINK_FROM, b"linked")
+    assert calls == ["000186A0.TMP"]
+    put(LINK_FROM, b"re-run")  # an existing frame is rewritten in place
+    assert len(calls) == 1
+
+    def refuse(a, b):
+        raise OSError("no hard links here")
+
+    monkeypatch.setattr(os, "link", refuse)
+    put(LINK_FROM + 1, b"fallback")
+
+
+# ---------------------------------------------------------------------------
+# cycle 35: long renders are encoded in parts on every core. The frames of the
+# finished video must be in recording order whatever order the parts end in.
+# Every frame shows its own number as a 4x4 grid of black/white blocks, which
+# survives lossy codecs, so the video itself says which frame is where.
+# ---------------------------------------------------------------------------
+def _numbered_recording(tmp_path, n, w=64, h=48):
+    i = np.arange(n)
+    rec = np.zeros((n, 8 + w * h), np.uint8)
+    rec[:, :8] = (1000 + 200 * i).astype("<u8").view(np.uint8).reshape(n, 8)
+    px = rec[:, 8:].reshape(n, h, w)
+    for b in range(16):
+        y, x = b // 4 * 12, b % 4 * 16
+        px[:, y : y + 12, x : x + 16] = np.where((i >> b) & 1, 220, 30)[:, None, None]
+    p = tmp_path / "numbered.bin"
+    rec.tofile(p)
+    return str(p), px
+
+
+def _numbers_shown(frames):
+    k = np.zeros(len(frames), int)
+    for b in range(16):
+        y, x = b // 4 * 12, b % 4 * 16
+        k |= (frames[:, y + 3 : y + 9, x + 4 : x + 12].mean((1, 2)) > 125).astype(int) << b
+    return k
+
+
+@pytest.fixture
+def parts_spy(monkeypatch):
+    """Render with 4 encoders on any machine; records what each parallel try returned."""
+    from opngx import video
+
+    if not video.ffmpeg_available():
+        pytest.skip("no ffmpeg")
+    monkeypatch.setattr(video, "_part_workers", lambda cw, ch: 4)
+    monkeypatch.setattr(video, "_PART_PIXELS", 0)  # tiny test frames
+    tries, real = [], video._render_parts
+    monkeypatch.setattr(video, "_render_parts", lambda *a: tries.append(real(*a)) or tries[-1])
+    return tries
+
+
+@pytest.mark.parametrize("codec,fps", [("h264", 30), ("h264", 500), ("h265", 30), ("ffv1", 30), ("ffv1", 500),
+                                       ("mjpeg", 30), ("vp9", 30), ("av1", 500)])
+def test_render_in_parts_keeps_every_frame_in_order(tmp_path, monkeypatch, parts_spy, codec, fps):
+    import time
+
+    from opngx import video
+
+    if not video.available_codecs()[codec]:
+        pytest.skip(f"no {codec} encoder")
+    n = 1037  # not a multiple of the parts
+    binp, px = _numbered_recording(tmp_path, n + 13)
+    ended, real = [], video._feed_ffmpeg
+
+    def late_first(cmd, s0, *a, **k):
+        if s0 == 0:
+            time.sleep(1.0)  # the first part ends last
+        r = real(cmd, s0, *a, **k)
+        ended.append(s0)
+        return r
+
+    monkeypatch.setattr(video, "_feed_ffmpeg", late_first)
+    out = tmp_path / "out" / ("v" + video.CODECS[codec]["ext"])
+    done = []
+    st = video.render_video(binp, str(out), mode="raw", width=64, height=48, codec=codec, fps=fps, start=13,
+                            progress=lambda k, total: done.append((k, total)))
+    assert parts_spy == [(n, 0, "")] and st["frames_written"] == n, parts_spy
+    assert len(ended) == 4 and ended != sorted(ended)
+    frames = video.decode_video_gray(str(out), 64, 48)
+    assert list(_numbers_shown(frames)) == list(range(13, n + 13))
+    if video.CODECS[codec]["lossless"]:
+        assert np.array_equal(frames, px[13:])
+    assert done[-1] == (n, n) and done == sorted(done)
+    assert [p.name for p in out.parent.iterdir()] == [out.name]  # no parts left behind
+
+
+def test_render_in_parts_never_accepts_a_wrong_join(tmp_path, monkeypatch, parts_spy):
+    """Parts joined in the wrong order must be noticed, and the plain
+    one-encoder render must then produce the right file."""
+    from opngx import video
+
+    binp, _ = _numbered_recording(tmp_path, 1000)
+    real_run = video.subprocess.run
+
+    def swapped(cmd, *a, **k):
+        if "concat" in cmd:
+            lst = Path(cmd[cmd.index("-i") + 1])
+            t = lst.read_text()
+            lst.write_text(t.replace("p00001", "X").replace("p00002", "p00001").replace("X", "p00002"))
+        return real_run(cmd, *a, **k)
+
+    monkeypatch.setattr(video.subprocess, "run", swapped)
+    for codec in ("ffv1", "h264"):
+        out = tmp_path / ("w" + video.CODECS[codec]["ext"])
+        st = video.render_video(binp, str(out), mode="raw", width=64, height=48, codec=codec, fps=25)
+        assert st["frames_written"] == 1000
+        assert list(_numbers_shown(video.decode_video_gray(str(out), 64, 48))) == list(range(1000)), codec
+    assert parts_spy == [None, None]
+    with pytest.raises(RuntimeError, match="ffmpeg failed"):  # the real reason, not a parts error
+        video.render_video(binp, str(tmp_path / "bad.notacontainer"), mode="raw", width=64, height=48)
+
+
+def test_render_in_parts_cancel_keeps_an_unbroken_start(tmp_path, monkeypatch, parts_spy):
+    from opngx import video
+
+    binp, _ = _numbered_recording(tmp_path, 4000)
+    seen = []
+    out = tmp_path / "c.mkv"
+    st = video.render_video(binp, str(out), mode="raw", width=64, height=48, codec="ffv1", fps=25,
+                            progress=lambda k, total: seen.append(k),
+                            should_cancel=lambda: bool(seen) and seen[-1] > 300)
+    assert st["cancelled"] and len(parts_spy) == 1 and parts_spy[0] is not None
+    if st["frames_written"]:
+        got = list(_numbers_shown(video.decode_video_gray(str(out), 64, 48)))
+        assert got == list(range(st["frames_written"]))
+    assert not list(tmp_path.glob(".opngx-parts-*"))
+
+
+def test_render_memory_does_not_grow_with_the_recording(tmp_path, monkeypatch):
+    """v2.3.0 prepared n/32 frames at a time: gigabytes for 1,500,000 frames."""
+    from opngx import video
+
+    if not video.ffmpeg_available():
+        pytest.skip("no ffmpeg")
+    p = tmp_path / "long.bin"
+    with open(p, "wb") as f:
+        f.truncate(250_000 * (8 + 64 * 48))
+    steps = []
+    monkeypatch.setattr(video, "_feed_ffmpeg", lambda cmd, s0, s1, block, step, *a, **k: (
+        steps.append((step, len(block(0, step)))), (0, 1, "stop here", b""))[1])
+    with pytest.raises(RuntimeError, match="stop here"):
+        video.render_video(str(p), str(tmp_path / "v.avi"), mode="raw", width=64, height=48, codec="avi_raw")
+    assert steps and all(size <= 16_000_000 for _s, size in steps), steps

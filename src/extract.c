@@ -71,6 +71,7 @@ struct opngx_job {
     int      name_width;
     int64_t  mtime_base_ms;
     int      allow_mixed;     /* opngx_job_allow_mixed() */
+    port_linkdir *links;      /* Windows, > 100,000 frames: no 8.3 names (port.h) */
 
     opngx_stats stats;
     char err[512];
@@ -324,6 +325,14 @@ typedef struct {
     int64_t         ahead;    /* read-ahead distance in frames (one round of chunks) */
 } extract_shared_t;
 
+/* write frame i of this run (its number in the recording decides how) */
+static int put_frame(const opngx_job *j, int64_t i, const char *path, const void *buf, size_t n) {
+    int64_t index = j->start_index + i;
+    if (j->links && index >= PORT_LINK_FROM)
+        return port_linkdir_write(j->links, (uint32_t)index, path, buf, n, j->mtime_base_ms + i);
+    return port_write_whole_file_t(path, buf, n, j->mtime_base_ms + i);
+}
+
 static void extract_worker(const port_worker_ctx *w, void *ud) {
     (void)w;
     extract_shared_t *sh = (extract_shared_t *)ud;
@@ -437,7 +446,7 @@ encoded:
                     if (flen2 == 0) { atomic_fetch_add(&sh->hard, 16); continue; }
                     snprintf(path, sizeof path, "%s/%s%0*lld%s", j->out_dir,
                              j->prefix, j->name_width, (long long)(base + i), j->ext);
-                    if (port_write_whole_file_t(path, filebuf, flen2, j->mtime_base_ms + i)) {
+                    if (put_frame(j, i, path, filebuf, flen2)) {
                         atomic_fetch_add(&sh->hard, 8);
                         continue;
                     }
@@ -467,7 +476,7 @@ encoded:
 
                 snprintf(path, sizeof path, "%s/%s%0*lld%s", j->out_dir,
                          j->prefix, j->name_width, (long long)(base + i), j->ext);
-                if (port_write_whole_file_t(path, filebuf, flen, j->mtime_base_ms + i)) {
+                if (put_frame(j, i, path, filebuf, flen)) {
                     atomic_fetch_add(&sh->hard, 8);
                     continue;
                 }
@@ -639,7 +648,10 @@ int opngx_job_run(opngx_job *j) {
                           (size_t)first * (size_t)stride);
     }
 
+    j->links = j->start_index + N > PORT_LINK_FROM ? port_linkdir_open(j->out_dir) : NULL;
     port_spawn_workers(jobs_effective, extract_worker, &sh);
+    port_linkdir_close(j->links);
+    j->links = NULL;
     if (j->p.verbose)
         fprintf(stderr, "\n");
 
