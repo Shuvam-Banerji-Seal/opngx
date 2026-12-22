@@ -56,6 +56,12 @@ Frames per second on 16 threads (Ryzen 7 250), same recording and settings:
 
 ## Verification
 
+- **The Windows slowdown, reproduced and fixed on real NTFS** (GitHub's Windows
+  machine, 8.3 names on, 1,500,000 tiny frames into one folder). The
+  v2.3.0 method ran at about 500 frames/s, fell to 72 frames/s past 1,000,000 files
+  and was stopped at 1,092,920 frames after 45 minutes. v2.3.1 finished all
+  1,500,000 in 11 minutes at up to 2,700 frames/s, with names and dates in frame
+  order. A smaller check of the same thing runs on Windows with every change.
 - **Order at full scale:** 1,500,000 frames, each carrying its own number in its
   pixels, extracted by 16 threads on Linux: every file holds the right frame; name order,
   date order and the timestamp table equal frame order.
@@ -64,6 +70,8 @@ Frames per second on 16 threads (Ryzen 7 250), same recording and settings:
   joined in the wrong order on purpose are noticed and the video is made again.
 - **Engine suite 57/57** on Linux, 55/55 for the Windows engine under Wine;
   **pytest 155** on Linux.
+- The parallel renders were tested on Linux, and for Windows with the bundled
+  Windows ffmpeg under Wine.
 
 ## Assets
 
